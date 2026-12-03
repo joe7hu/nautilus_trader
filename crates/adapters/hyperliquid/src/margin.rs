@@ -654,18 +654,13 @@ mod tests {
     }
 
     #[rstest]
-    fn explicit_tier_zero_simulation_fees_flow_through_native_portfolio() {
+    fn tier_zero_definition_fees_flow_through_native_portfolio() {
         *msgbus::get_message_bus().borrow_mut() = MessageBus::default();
         let original = btc();
         let original_definition = serde_json::to_value(&original).unwrap();
-        assert_eq!(original.maker_fee(), Decimal::ZERO);
-        assert_eq!(original.taker_fee(), Decimal::ZERO);
-        let mut simulation = original.clone();
-        let InstrumentAny::CryptoPerpetual(ref mut perp) = simulation else {
-            unreachable!()
-        };
-        perp.maker_fee = Decimal::new(15, 5);
-        perp.taker_fee = Decimal::new(45, 5);
+        assert_eq!(original.maker_fee(), Decimal::new(15, 5));
+        assert_eq!(original.taker_fee(), Decimal::new(45, 5));
+        let simulation = original.clone();
         assert_eq!(simulation.info(), original.info());
         assert_eq!(simulation.quote_currency(), Currency::USDT());
         assert_eq!(simulation.cost_currency(), Currency::USDC());
@@ -814,12 +809,7 @@ mod tests {
         #[case] reducing_tier_crossing: bool,
     ) {
         *msgbus::get_message_bus().borrow_mut() = MessageBus::default();
-        let mut instrument = btc();
-        let InstrumentAny::CryptoPerpetual(ref mut perp) = instrument else {
-            unreachable!()
-        };
-        perp.maker_fee = Decimal::new(15, 5);
-        perp.taker_fee = Decimal::new(45, 5);
+        let instrument = btc();
         let mut account = paper_account();
         if reducing_tier_crossing {
             account.set_default_leverage(Decimal::from(40));
@@ -961,15 +951,7 @@ mod tests {
         let definitions = parse_perp_instruments(&meta, 0).unwrap();
         let instruments: Vec<_> = definitions
             .iter()
-            .map(|definition| {
-                let mut instrument = create_instrument_from_def(definition, 0.into()).unwrap();
-                let InstrumentAny::CryptoPerpetual(ref mut perp) = instrument else {
-                    unreachable!()
-                };
-                perp.maker_fee = Decimal::new(15, 5);
-                perp.taker_fee = Decimal::new(45, 5);
-                instrument
-            })
+            .map(|definition| create_instrument_from_def(definition, 0.into()).unwrap())
             .collect();
         assert_eq!(instruments[0].id().symbol.as_str(), "BTC-USD-PERP");
         assert_eq!(instruments[1].id().symbol.as_str(), "ETH-USD-PERP");

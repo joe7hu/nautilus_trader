@@ -785,9 +785,19 @@ fn info_with_asset_index(info: Option<Params>, asset_index: u32) -> Params {
     info
 }
 
+/// Hyperliquid base-tier (tier 0) perpetual maker fee rate: 0.015% of notional.
+pub const PERP_TIER_ZERO_MAKER_FEE: Decimal = Decimal::from_parts(15, 0, 0, false, 5);
+
+/// Hyperliquid base-tier (tier 0) perpetual taker fee rate: 0.045% of notional.
+pub const PERP_TIER_ZERO_TAKER_FEE: Decimal = Decimal::from_parts(45, 0, 0, false, 5);
+
 /// Converts a single Hyperliquid instrument definition into a Nautilus `InstrumentAny`.
 ///
 /// Returns `None` if the conversion fails (e.g., unsupported market type).
+///
+/// Validator perpetuals carry the base-tier fee schedule so simulated fills and fee
+/// budgets charge the venue's default rates. Builder-deployed (HIP-3) perpetuals and
+/// spot pairs keep zero rates because their fees depend on the deployer or pair.
 ///
 /// # Panics
 ///
@@ -850,6 +860,7 @@ pub fn create_instrument_from_def(
             };
             let min_notional = Some(min_order_notional(settlement_currency)?);
             let info = serde_json::from_str::<Params>(&def.raw_data).ok();
+            let tier_zero = !def.is_hip3;
 
             Some(InstrumentAny::CryptoPerpetual(
                 CryptoPerpetual::builder()
@@ -864,6 +875,8 @@ pub fn create_instrument_from_def(
                     .price_increment(price_increment)
                     .size_increment(size_increment)
                     .maybe_min_notional(min_notional)
+                    .maybe_maker_fee(tier_zero.then_some(PERP_TIER_ZERO_MAKER_FEE))
+                    .maybe_taker_fee(tier_zero.then_some(PERP_TIER_ZERO_TAKER_FEE))
                     .info(info_with_asset_index(info, def.asset_index))
                     // Identical to ts_init for now
                     .ts_event(ts_init)
@@ -1503,6 +1516,37 @@ mod tests {
                 assert_eq!(perp.settlement_currency.code, "USDC");
             }
             other => panic!("Expected CryptoPerpetual, was {other:?}"),
+        }
+    }
+
+    #[rstest]
+    fn test_create_instrument_from_def_perp_carries_tier_zero_fees() {
+        let meta: PerpMeta = load_test_data("http_meta_perp_sample.json");
+        let mut defs = parse_perp_instruments(&meta, 0).unwrap();
+        defs.extend(parse_perp_instruments(&meta, 110_000).unwrap());
+
+        assert!(defs.iter().any(|def| !def.is_hip3));
+        assert!(defs.iter().any(|def| def.is_hip3));
+
+        for def in &defs {
+            let instrument = create_instrument_from_def(def, UnixNanos::default()).unwrap();
+            let (maker, taker) = if def.is_hip3 {
+                (Decimal::ZERO, Decimal::ZERO)
+            } else {
+                (dec!(0.00015), dec!(0.00045))
+            };
+            assert_eq!(
+                instrument.maker_fee(),
+                maker,
+                "maker fee for {}",
+                def.symbol
+            );
+            assert_eq!(
+                instrument.taker_fee(),
+                taker,
+                "taker fee for {}",
+                def.symbol
+            );
         }
     }
 
