@@ -66,7 +66,7 @@ use nautilus_model::{
     accounts::{Account, AccountAny, MarginAccount, margin_model::MarginModelHandle},
     data::{
         Bar, FundingRateUpdate, IndexPriceUpdate, InstrumentClose, InstrumentStatus,
-        OrderBookDeltas, QuoteTick, TradeTick,
+        MarkPriceUpdate, OrderBookDeltas, QuoteTick, TradeTick,
     },
     enums::{AccountType, AggressorSide, BookType, OmsType, PositionAdjustmentType},
     events::{
@@ -392,6 +392,8 @@ struct RegisteredHandlers {
     funding_handler: TypedHandler<FundingRateUpdate>,
     index_pattern: MStr<Pattern>,
     index_handler: TypedHandler<IndexPriceUpdate>,
+    mark_pattern: MStr<Pattern>,
+    mark_handler: TypedHandler<MarkPriceUpdate>,
     position_pattern: MStr<Pattern>,
     position_handler: TypedHandler<PositionEvent>,
 }
@@ -895,6 +897,24 @@ impl SandboxExecutionClient {
         Ok(())
     }
 
+    /// Records a mark price from the venue context stream on a client that settles funding every
+    /// whole hour.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a client without hourly funding or a foreign mark price.
+    pub fn process_mark_price(&self, update: MarkPriceUpdate) -> anyhow::Result<()> {
+        let funding = self.inner.borrow().funding.clone();
+        anyhow::ensure!(
+            funding.enabled.get() && funding.hourly(),
+            "native hourly funding is disabled"
+        );
+        SandboxFunding::schedule(&self.inner);
+        funding.owner.borrow_mut().observe_mark(update)?;
+        SandboxFunding::schedule(&self.inner);
+        Ok(())
+    }
+
     /// Captures the complete original native funding state at a coherent financial cut.
     ///
     /// # Errors
@@ -1086,6 +1106,23 @@ impl SandboxExecutionClient {
                 }
             })
         };
+        let mark_handler = {
+            let inner = inner_weak.clone();
+            TypedHandler::from(move |update: &MarkPriceUpdate| {
+                if update.instrument_id.venue == venue
+                    && let Some(inner) = inner.upgrade()
+                {
+                    let funding = inner.borrow().funding.clone();
+                    if funding.enabled.get() && funding.active.get() && funding.hourly() {
+                        SandboxFunding::schedule(&inner);
+                        if let Err(e) = funding.owner.borrow_mut().observe_mark(*update) {
+                            log::error!("Native hourly funding context rejected: {e}");
+                        }
+                        SandboxFunding::schedule(&inner);
+                    }
+                }
+            })
+        };
         let position_handler = {
             TypedHandler::from(move |event: &PositionEvent| {
                 let PositionEvent::PositionClosed(position_closed) = event else {
@@ -1119,6 +1156,7 @@ impl SandboxExecutionClient {
         let position_pattern: MStr<Pattern> = "events.position.*".into();
         let funding_pattern: MStr<Pattern> = format!("data.funding_rates.{venue}.*").into();
         let index_pattern: MStr<Pattern> = format!("data.index_prices.{venue}.*").into();
+        let mark_pattern: MStr<Pattern> = format!("data.mark_prices.{venue}.*").into();
 
         msgbus::subscribe_book_deltas(deltas_pattern, deltas_handler.clone(), Some(10));
         msgbus::subscribe_quotes(quote_pattern, quote_handler.clone(), Some(10));
@@ -1129,6 +1167,7 @@ impl SandboxExecutionClient {
         msgbus::subscribe_position_events(position_pattern, position_handler.clone(), Some(10));
         msgbus::subscribe_funding_rates(funding_pattern, funding_handler.clone(), Some(10));
         msgbus::subscribe_index_prices(index_pattern, index_handler.clone(), Some(10));
+        msgbus::subscribe_mark_prices(mark_pattern, mark_handler.clone(), Some(10));
 
         *self.handlers.borrow_mut() = Some(RegisteredHandlers {
             deltas_pattern,
@@ -1147,6 +1186,8 @@ impl SandboxExecutionClient {
             funding_handler,
             index_pattern,
             index_handler,
+            mark_pattern,
+            mark_handler,
             position_pattern,
             position_handler,
         });
@@ -1167,6 +1208,7 @@ impl SandboxExecutionClient {
             msgbus::unsubscribe_instrument_close(handlers.close_pattern, &handlers.close_handler);
             msgbus::unsubscribe_funding_rates(handlers.funding_pattern, &handlers.funding_handler);
             msgbus::unsubscribe_index_prices(handlers.index_pattern, &handlers.index_handler);
+            msgbus::unsubscribe_mark_prices(handlers.mark_pattern, &handlers.mark_handler);
             msgbus::unsubscribe_position_events(
                 handlers.position_pattern,
                 &handlers.position_handler,

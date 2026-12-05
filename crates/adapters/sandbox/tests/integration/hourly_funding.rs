@@ -31,7 +31,7 @@ use nautilus_execution::{
 use nautilus_live::runner::AsyncRunner;
 use nautilus_model::{
     accounts::Account,
-    data::{FundingRateUpdate, IndexPriceUpdate, QuoteTick},
+    data::{FundingRateUpdate, IndexPriceUpdate, MarkPriceUpdate, QuoteTick},
     enums::{AccountType, BookType, OmsType, OrderSide, OrderType, TimeInForce},
     identifiers::{AccountId, ClientId, InstrumentId, Symbol, TraderId, Venue},
     instruments::{Instrument, InstrumentAny, stubs::crypto_perpetual_ethusdt},
@@ -185,6 +185,19 @@ impl Hourly {
         let now = self.now();
         self.client
             .process_index_price(IndexPriceUpdate::new(
+                instrument,
+                Price::from(price),
+                now,
+                now,
+            ))
+            .unwrap();
+        self.drain();
+    }
+
+    fn mark(&mut self, instrument: InstrumentId, price: &str) {
+        let now = self.now();
+        self.client
+            .process_mark_price(MarkPriceUpdate::new(
                 instrument,
                 Price::from(price),
                 now,
@@ -430,11 +443,9 @@ async fn hourly_funding_restore_refuses_changed_schedule_receipts_and_missed_rec
     late_oracle["receipts"][0]["price_cut"]["Index"]["ts_event"] = (11 * HOUR + 1).into();
     assert!(restore(late_oracle).is_err());
 
-    let mut stale_oracle = original.clone();
-    stale_oracle["receipts"][0]["price_cut"]["Index"]["ts_event"] =
-        (11 * HOUR - 61 * SECOND).into();
-    stale_oracle["receipts"][0]["price_cut"]["Index"]["ts_init"] = (11 * HOUR - 61 * SECOND).into();
-    assert!(restore(stale_oracle).is_err());
+    let mut received_late_oracle = original.clone();
+    received_late_oracle["receipts"][0]["price_cut"]["Index"]["ts_init"] = (11 * HOUR + 1).into();
+    assert!(restore(received_late_oracle).is_err());
 
     let mut future_missed = original.clone();
     future_missed["missed"][0]["boundary"] = (13 * HOUR).into();
@@ -447,4 +458,38 @@ async fn hourly_funding_restore_refuses_changed_schedule_receipts_and_missed_rec
     let mut unfunded = original;
     unfunded["receipts"] = serde_json::json!([]);
     assert!(restore(unfunded).is_err());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn hourly_funding_keeps_an_unchanged_rate_current_only_while_the_context_stream_is_live() {
+    let mut hourly = Hourly::new(10 * HOUR + SECOND).await;
+    let (eth, btc) = (hourly.eth.id(), hourly.btc.id());
+    hourly.order(eth, OrderSide::Buy, "0.010");
+    hourly.order(btc, OrderSide::Sell, "0.020");
+
+    hourly.context(10 * HOUR + 10 * SECOND, Decimal::new(1, 4));
+    hourly.at(11 * HOUR - 20 * SECOND);
+    hourly.mark(eth, "4101.00");
+    hourly.mark(btc, "4001.00");
+    hourly.live(11 * HOUR - SECOND);
+    hourly.live(11 * HOUR);
+    let repeated = hourly.checkpoint();
+    assert_eq!(repeated.receipts().len(), 2);
+    assert!(repeated.missed().is_empty());
+    assert_eq!(hourly.funding(eth), vec![usdt("-0.00410000")]);
+    assert_eq!(hourly.funding(btc), vec![usdt("0.00800000")]);
+
+    hourly.live(12 * HOUR - SECOND);
+    hourly.live(12 * HOUR);
+    let silent = hourly.checkpoint();
+    assert_eq!(silent.receipts().len(), 2);
+    assert_eq!(silent.missed().len(), 2);
+    assert!(
+        silent
+            .missed()
+            .iter()
+            .all(|missed| missed.boundary.as_u64() == 12 * HOUR
+                && missed.reason == MissedFundingReason::InputsUnavailable)
+    );
+    assert_eq!(hourly.funding(eth).len(), 1);
 }

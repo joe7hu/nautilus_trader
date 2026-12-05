@@ -163,7 +163,7 @@ impl HourlySchedule {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MissedFundingReason {
-    /// No live rate, oracle price or feed observation was available at the boundary.
+    /// No rate, oracle price, live context stream or feed observation was available at the boundary.
     InputsUnavailable,
     /// The owner was not running within five seconds after the boundary.
     OwnerStopped,
@@ -190,6 +190,7 @@ struct HourlyContext {
     rate: Option<FundingRateUpdate>,
     index: Option<IndexPriceUpdate>,
     observed_ns: Option<UnixNanos>,
+    context_ns: Option<UnixNanos>,
 }
 
 impl HourlyContext {
@@ -201,10 +202,13 @@ impl HourlyContext {
         let rate = self.rate?;
         let index = self.index?;
         let observed = self.observed_ns?;
+        let context = self.context_ns?;
         (FundingOwner::hourly_inputs_valid(&rate, &index, boundary)
             && rate.instrument_id == instrument
             && observed <= boundary
-            && boundary.as_u64() - observed.as_u64() <= HOURLY_INPUT_AGE_NS)
+            && boundary.as_u64() - observed.as_u64() <= HOURLY_INPUT_AGE_NS
+            && context <= boundary
+            && boundary.as_u64() - context.as_u64() <= HOURLY_CONTEXT_AGE_NS)
             .then_some((rate, index))
     }
 }
@@ -433,8 +437,6 @@ impl FundingOwner {
             && index.value.as_decimal() > Decimal::ZERO
             && index.ts_event <= boundary
             && index.ts_init <= boundary
-            && boundary.as_u64() - rate.ts_init.as_u64() <= HOURLY_CONTEXT_AGE_NS
-            && boundary.as_u64() - index.ts_init.as_u64() <= HOURLY_CONTEXT_AGE_NS
     }
 
     fn hourly_context(&mut self, instrument: InstrumentId) -> anyhow::Result<&mut HourlyContext> {
@@ -452,6 +454,11 @@ impl FundingOwner {
         );
     }
 
+    fn observe_context_stream(context: &mut HourlyContext, ts_init: UnixNanos) {
+        context.context_ns = Some(context.context_ns.map_or(ts_init, |seen| seen.max(ts_init)));
+        Self::observe(context, ts_init);
+    }
+
     /// Records the latest live hourly rate for an instrument.
     ///
     /// # Errors
@@ -466,7 +473,7 @@ impl FundingOwner {
         {
             context.rate = Some(update);
         }
-        Self::observe(context, update.ts_init);
+        Self::observe_context_stream(context, update.ts_init);
         Ok(())
     }
 
@@ -483,7 +490,21 @@ impl FundingOwner {
         {
             context.index = Some(update);
         }
-        Self::observe(context, update.ts_init);
+        Self::observe_context_stream(context, update.ts_init);
+        Ok(())
+    }
+
+    /// Records a mark price from the venue context stream that also carries the rate and oracle.
+    ///
+    /// The venue publishes an unchanged rate or oracle only once, so a live context stream keeps
+    /// the latest rate and oracle current.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unbound owner or a foreign venue.
+    pub fn observe_mark(&mut self, update: MarkPriceUpdate) -> anyhow::Result<()> {
+        let context = self.hourly_context(update.instrument_id)?;
+        Self::observe_context_stream(context, update.ts_init);
         Ok(())
     }
 
