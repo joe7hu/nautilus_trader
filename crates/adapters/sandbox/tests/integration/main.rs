@@ -15,5 +15,6 @@
 
 mod execution;
 mod funding;
+mod hourly_funding;
 mod maintenance;
 mod python;

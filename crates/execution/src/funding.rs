@@ -35,7 +35,7 @@ use nautilus_model::{
     data::{FundingRateUpdate, IndexPriceUpdate, MarkPriceUpdate},
     enums::PositionAdjustmentType,
     events::{AccountState, FundingSettlement, PositionAdjusted, PositionEvent},
-    identifiers::{AccountId, InstrumentId, Venue},
+    identifiers::{AccountId, InstrumentId, PositionId, Venue},
     position::Position,
     types::{AccountBalance, Currency, MarginBalance, Money, Price},
 };
@@ -139,6 +139,82 @@ pub struct FundingWindow {
     pub deadline: UnixNanos,
 }
 
+const HOUR_NS: u64 = 3_600_000_000_000;
+const HOURLY_INPUT_AGE_NS: u64 = 5_000_000_000;
+
+/// Clock-driven settlement of every open position at each whole hour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HourlySchedule {
+    /// Last whole hour that was settled or recorded as missed.
+    pub settled_through: UnixNanos,
+}
+
+impl HourlySchedule {
+    /// Returns the next whole hour to settle.
+    #[must_use]
+    pub fn next(&self) -> UnixNanos {
+        UnixNanos::from(self.settled_through.as_u64() + HOUR_NS)
+    }
+}
+
+/// Why an hourly boundary settled no funding for open positions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissedFundingReason {
+    /// No live rate, oracle price or feed observation was available at the boundary.
+    InputsUnavailable,
+    /// The owner was not running within five seconds after the boundary.
+    OwnerStopped,
+    /// Native settlement refused the inputs before any financial change.
+    SettlementRefused,
+}
+
+/// An hourly boundary at which open positions settled no funding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MissedFunding {
+    /// Whole hour that was not settled.
+    pub boundary: UnixNanos,
+    /// Instrument whose open positions settled no funding.
+    pub instrument_id: InstrumentId,
+    /// Open positions at the time the boundary was recorded.
+    pub positions: Vec<PositionId>,
+    /// Why no funding settled.
+    pub reason: MissedFundingReason,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct HourlyContext {
+    rate: Option<FundingRateUpdate>,
+    index: Option<IndexPriceUpdate>,
+    observed_ns: Option<UnixNanos>,
+}
+
+impl HourlyContext {
+    fn inputs(
+        &self,
+        instrument: InstrumentId,
+        boundary: UnixNanos,
+    ) -> Option<(FundingRateUpdate, IndexPriceUpdate)> {
+        let rate = self.rate?;
+        let index = self.index?;
+        let observed = self.observed_ns?;
+        (FundingOwner::hourly_inputs_valid(&rate, &index, boundary)
+            && rate.instrument_id == instrument
+            && observed <= boundary
+            && boundary.as_u64() - observed.as_u64() <= HOURLY_INPUT_AGE_NS)
+            .then_some((rate, index))
+    }
+}
+
+#[derive(Clone, Debug)]
+struct HourlySeal {
+    boundary: UnixNanos,
+    late: bool,
+    context: BTreeMap<InstrumentId, HourlyContext>,
+}
+
 /// A coherent native funding cut, restorable only against its original native state.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -148,10 +224,14 @@ pub struct FundingCheckpoint {
     frozen_account: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     window: Option<FundingWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hourly: Option<HourlySchedule>,
     account: AccountAny,
     positions: Vec<Position>,
     pending: Vec<FundingRateUpdate>,
     receipts: Vec<FundingReceipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    missed: Vec<MissedFunding>,
 }
 
 impl FundingCheckpoint {
@@ -177,6 +257,18 @@ impl FundingCheckpoint {
     #[must_use]
     pub const fn window(&self) -> Option<FundingWindow> {
         self.window
+    }
+
+    /// Returns the hourly schedule, if this account settles every whole hour.
+    #[must_use]
+    pub const fn hourly(&self) -> Option<HourlySchedule> {
+        self.hourly
+    }
+
+    /// Returns hourly boundaries at which open positions settled no funding.
+    #[must_use]
+    pub fn missed(&self) -> &[MissedFunding] {
+        &self.missed
     }
 
     /// Returns original pending native observations.
@@ -219,6 +311,10 @@ pub struct FundingOwner {
     cache: Rc<RefCell<Cache>>,
     frozen_account: bool,
     window: Option<FundingWindow>,
+    hourly: Option<HourlySchedule>,
+    context: BTreeMap<InstrumentId, HourlyContext>,
+    hourly_seal: Option<HourlySeal>,
+    missed: Vec<MissedFunding>,
     pending: BTreeMap<(UnixNanos, InstrumentId), FundingRateUpdate>,
     applied: BTreeMap<(UnixNanos, InstrumentId), FundingReceipt>,
     poisoned: Option<String>,
@@ -248,6 +344,10 @@ impl FundingOwner {
             cache,
             frozen_account,
             window: None,
+            hourly: None,
+            context: BTreeMap::new(),
+            hourly_seal: None,
+            missed: Vec::new(),
             pending: BTreeMap::new(),
             applied: BTreeMap::new(),
             poisoned: None,
@@ -282,6 +382,235 @@ impl FundingOwner {
         self.window
     }
 
+    /// Settles every open position at each whole hour from the latest live context.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an initialized owner, a finite window or a venue without hourly funding.
+    pub fn bind_hourly(&mut self, now: UnixNanos) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.pending.is_empty()
+                && self.applied.is_empty()
+                && self.sealed.is_empty()
+                && self.poisoned.is_none()
+                && self.window.is_none()
+                && self.hourly.is_none(),
+            "hourly funding requires an uninitialized unbounded owner"
+        );
+        anyhow::ensure!(
+            self.venue.as_str() == "HYPERLIQUID",
+            "hourly funding is unavailable for this venue"
+        );
+        self.hourly = Some(HourlySchedule {
+            settled_through: UnixNanos::from(now.as_u64() - now.as_u64() % HOUR_NS),
+        });
+        Ok(())
+    }
+
+    /// Returns the hourly schedule, if bound.
+    #[must_use]
+    pub const fn hourly(&self) -> Option<HourlySchedule> {
+        self.hourly
+    }
+
+    /// Returns hourly boundaries at which open positions settled no funding.
+    #[must_use]
+    pub fn missed(&self) -> &[MissedFunding] {
+        &self.missed
+    }
+
+    fn hourly_inputs_valid(
+        rate: &FundingRateUpdate,
+        index: &IndexPriceUpdate,
+        boundary: UnixNanos,
+    ) -> bool {
+        boundary.as_u64().is_multiple_of(HOUR_NS)
+            && rate.interval == Some(60)
+            && rate.ts_event <= boundary
+            && rate.ts_init <= boundary
+            && index.instrument_id == rate.instrument_id
+            && index.value.as_decimal() > Decimal::ZERO
+            && index.ts_event <= boundary
+            && index.ts_init <= boundary
+    }
+
+    fn hourly_context(&mut self, instrument: InstrumentId) -> anyhow::Result<&mut HourlyContext> {
+        anyhow::ensure!(self.hourly.is_some(), "hourly funding is not bound");
+        anyhow::ensure!(self.poisoned.is_none(), "native funding owner is uncertain");
+        anyhow::ensure!(instrument.venue == self.venue, "foreign funding venue");
+        Ok(self.context.entry(instrument).or_default())
+    }
+
+    fn observe(context: &mut HourlyContext, ts_init: UnixNanos) {
+        context.observed_ns = Some(
+            context
+                .observed_ns
+                .map_or(ts_init, |seen| seen.max(ts_init)),
+        );
+    }
+
+    /// Records the latest live hourly rate for an instrument.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unbound owner, a foreign venue or a rate without an hourly interval.
+    pub fn observe_rate(&mut self, update: FundingRateUpdate) -> anyhow::Result<()> {
+        anyhow::ensure!(update.interval == Some(60), "funding rate is not hourly");
+        let context = self.hourly_context(update.instrument_id)?;
+        if context
+            .rate
+            .is_none_or(|rate| rate.ts_init <= update.ts_init)
+        {
+            context.rate = Some(update);
+        }
+        Self::observe(context, update.ts_init);
+        Ok(())
+    }
+
+    /// Records the latest live oracle price for an instrument.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unbound owner or a foreign venue.
+    pub fn observe_index(&mut self, update: IndexPriceUpdate) -> anyhow::Result<()> {
+        let context = self.hourly_context(update.instrument_id)?;
+        if context
+            .index
+            .is_none_or(|index| index.ts_init <= update.ts_init)
+        {
+            context.index = Some(update);
+        }
+        Self::observe(context, update.ts_init);
+        Ok(())
+    }
+
+    /// Records a live market observation that proves the feed was connected.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unbound owner or a foreign venue.
+    pub fn observe_market(
+        &mut self,
+        instrument: InstrumentId,
+        ts_init: UnixNanos,
+    ) -> anyhow::Result<()> {
+        let context = self.hourly_context(instrument)?;
+        Self::observe(context, ts_init);
+        Ok(())
+    }
+
+    /// Returns the next whole hour when it is due at the supplied clock.
+    #[must_use]
+    pub fn hourly_due(&self, now: UnixNanos) -> Option<UnixNanos> {
+        let next = self.hourly?.next();
+        (self.hourly_seal.is_none() && next <= now).then_some(next)
+    }
+
+    /// Freezes the inputs of the due hour before a FIFO execution-channel barrier is queued.
+    ///
+    /// Returns the sealed boundary.
+    pub fn seal_hour(&mut self, now: UnixNanos) -> Option<UnixNanos> {
+        let boundary = self.hourly_due(now)?;
+        self.hourly_seal = Some(HourlySeal {
+            boundary,
+            late: now.as_u64() - boundary.as_u64() > HOURLY_INPUT_AGE_NS,
+            context: self.context.clone(),
+        });
+        Some(boundary)
+    }
+
+    /// Settles or records every open position at the sealed hour after earlier execution events.
+    #[must_use]
+    pub fn process_hourly<P: FundingAccountPublisher + ?Sized>(
+        &mut self,
+        publisher: &P,
+    ) -> FundingProgress {
+        if self.poisoned.is_some() {
+            return FundingProgress::Uncertain;
+        }
+        let Some(seal) = self.hourly_seal.clone() else {
+            return FundingProgress::Deferred;
+        };
+        if self
+            .cache
+            .borrow()
+            .account_for_venue(&self.venue)
+            .is_none_or(|account| account.id() != publisher.account_id())
+        {
+            return FundingProgress::Deferred;
+        }
+        let open: BTreeMap<InstrumentId, Vec<PositionId>> = {
+            let cache = self.cache.borrow();
+            let mut open: BTreeMap<InstrumentId, Vec<PositionId>> = BTreeMap::new();
+            for position in cache.positions_open(
+                Some(&self.venue),
+                None,
+                None,
+                Some(&publisher.account_id()),
+                None,
+            ) {
+                open.entry(position.instrument_id)
+                    .or_default()
+                    .push(position.id);
+            }
+            open
+        };
+        let mut progress = FundingProgress::Empty;
+        for (instrument, mut positions) in open {
+            let key = (seal.boundary, instrument);
+            if self.applied.contains_key(&key)
+                || self.missed.iter().any(|missed| {
+                    missed.boundary == seal.boundary && missed.instrument_id == instrument
+                })
+            {
+                continue;
+            }
+            let inputs = (!seal.late)
+                .then(|| seal.context.get(&instrument))
+                .flatten()
+                .and_then(|context| context.inputs(instrument, seal.boundary));
+            let Some((rate, index)) = inputs else {
+                positions.sort();
+                self.missed.push(MissedFunding {
+                    boundary: seal.boundary,
+                    instrument_id: instrument,
+                    positions,
+                    reason: if seal.late {
+                        MissedFundingReason::OwnerStopped
+                    } else {
+                        MissedFundingReason::InputsUnavailable
+                    },
+                });
+                continue;
+            };
+            if !self.settle_replay(
+                &rate,
+                seal.boundary,
+                Some(FundingPriceCut::Index(index)),
+                Some(publisher),
+                true,
+            ) {
+                if self.poisoned.is_some() {
+                    return FundingProgress::Uncertain;
+                }
+                positions.sort();
+                self.missed.push(MissedFunding {
+                    boundary: seal.boundary,
+                    instrument_id: instrument,
+                    positions,
+                    reason: MissedFundingReason::SettlementRefused,
+                });
+                continue;
+            }
+            progress = FundingProgress::Applied;
+        }
+        if let Some(hourly) = self.hourly.as_mut() {
+            hourly.settled_through = seal.boundary;
+        }
+        self.hourly_seal = None;
+        progress
+    }
+
     /// Checks a matching ingress against original pending input and native clock limits.
     #[must_use]
     pub fn matching_ready(
@@ -292,6 +621,9 @@ impl FundingOwner {
     ) -> bool {
         if self.blocks_execution(now) {
             return false;
+        }
+        if let Some(hourly) = self.hourly {
+            return event.is_none_or(|event| event < hourly.next());
         }
         let Some(((boundary, _), rate)) =
             self.pending.iter().find(|((_, id), _)| *id == instrument)
@@ -362,6 +694,9 @@ impl FundingOwner {
     }
     /// Returns the next pending boundary.
     pub fn next_boundary(&self) -> Option<UnixNanos> {
+        if let Some(hourly) = self.hourly {
+            return Some(hourly.next());
+        }
         self.pending
             .first_key_value()
             .map(|((boundary, _), _)| *boundary)
@@ -426,6 +761,9 @@ impl FundingOwner {
         self.pending.clear();
         self.applied.clear();
         self.sealed.clear();
+        self.context.clear();
+        self.hourly_seal = None;
+        self.missed.clear();
         self.poisoned = None;
     }
     /// Resolves the original explicit or interval-aligned native boundary.
@@ -524,7 +862,16 @@ impl FundingOwner {
             return true;
         }
 
-        if !Self::settlement_inputs_valid(funding_rate, price_cut.as_ref(), ts_event) {
+        let inputs_valid = if self.hourly.is_some() {
+            matches!(
+                price_cut.as_ref(),
+                Some(FundingPriceCut::Index(index))
+                    if Self::hourly_inputs_valid(funding_rate, index, ts_event)
+            )
+        } else {
+            Self::settlement_inputs_valid(funding_rate, price_cut.as_ref(), ts_event)
+        };
+        if !inputs_valid {
             return false;
         }
         let Some(settlement_price) = price_cut.as_ref().and_then(FundingPriceCut::price) else {
@@ -860,6 +1207,10 @@ impl FundingOwner {
     ///
     /// Returns an error for missing clocks, foreign instruments, or conflicting consumed input.
     pub fn queue_live(&mut self, update: FundingRateUpdate) -> anyhow::Result<Option<UnixNanos>> {
+        anyhow::ensure!(
+            self.hourly.is_none(),
+            "hourly funding observes rates instead of queueing them"
+        );
         let now = self.clock.borrow().timestamp_ns();
         anyhow::ensure!(
             update.ts_event <= now && update.ts_init <= now,
@@ -1030,6 +1381,7 @@ impl FundingOwner {
     /// Releases an unexecuted barrier when its native runner is stopped on the owner thread.
     pub fn cancel_barrier(&mut self) {
         self.sealed.clear();
+        self.hourly_seal = None;
     }
 
     /// Returns whether matching must wait for a due, sealed or uncertain boundary.
@@ -1037,6 +1389,7 @@ impl FundingOwner {
     pub fn blocks_execution(&self, now: UnixNanos) -> bool {
         self.poisoned.is_some()
             || !self.sealed.is_empty()
+            || self.hourly_seal.is_some()
             || self.next_boundary().is_some_and(|boundary| boundary <= now)
     }
 
@@ -1047,7 +1400,7 @@ impl FundingOwner {
     /// Returns an error when a boundary is in flight, application is unverified, or the account is absent.
     pub fn checkpoint(&self, account_id: AccountId) -> anyhow::Result<FundingCheckpoint> {
         anyhow::ensure!(
-            self.poisoned.is_none() && self.sealed.is_empty(),
+            self.poisoned.is_none() && self.sealed.is_empty() && self.hourly_seal.is_none(),
             "funding checkpoint has an unresolved boundary"
         );
         anyhow::ensure!(
@@ -1077,10 +1430,12 @@ impl FundingOwner {
             venue: self.venue,
             frozen_account: self.frozen_account,
             window: self.window,
+            hourly: self.hourly,
             account,
             positions,
             pending: self.pending.values().copied().collect(),
             receipts: self.applied.values().cloned().collect(),
+            missed: self.missed.clone(),
         })
     }
 
@@ -1098,7 +1453,8 @@ impl FundingOwner {
             self.pending.is_empty()
                 && self.applied.is_empty()
                 && self.sealed.is_empty()
-                && self.poisoned.is_none(),
+                && self.poisoned.is_none()
+                && self.hourly.is_none(),
             "funding owner already initialized"
         );
         anyhow::ensure!(
@@ -1106,8 +1462,18 @@ impl FundingOwner {
                 && checkpoint.venue == self.venue
                 && checkpoint.frozen_account == self.frozen_account
                 && checkpoint.window == self.window
+                && (checkpoint.hourly.is_none()
+                    || (self.window.is_none()
+                        && self.venue.as_str() == "HYPERLIQUID"
+                        && checkpoint.pending.is_empty()))
+                && (checkpoint.hourly.is_some() || checkpoint.missed.is_empty())
                 && checkpoint.account.id() == account_id,
             "foreign funding checkpoint"
+        );
+        let hourly = checkpoint.hourly;
+        anyhow::ensure!(
+            hourly.is_none_or(|hourly| hourly.settled_through.as_u64().is_multiple_of(HOUR_NS)),
+            "invalid hourly funding schedule"
         );
         let cache = self.cache.borrow();
         let account = cache
@@ -1143,22 +1509,34 @@ impl FundingOwner {
 
         for receipt in checkpoint.receipts {
             let key = (receipt.boundary, receipt.original_rate.instrument_id);
+            let identity_valid = match hourly {
+                Some(hourly) => {
+                    key.0.as_u64().is_multiple_of(HOUR_NS)
+                        && key.0 <= hourly.settled_through
+                        && receipt.progress == FundingProgress::Applied
+                }
+                None => Self::boundary(&receipt.original_rate) == Some(key.0),
+            };
             anyhow::ensure!(
-                key.1.venue == self.venue
-                    && Self::boundary(&receipt.original_rate) == Some(key.0)
-                    && !pending.contains_key(&key),
+                key.1.venue == self.venue && identity_valid && !pending.contains_key(&key),
                 "invalid consumed funding identity"
             );
 
             if receipt.progress == FundingProgress::Applied {
-                anyhow::ensure!(
+                let inputs_valid = if hourly.is_some() {
+                    matches!(
+                        receipt.price_cut.as_ref(),
+                        Some(FundingPriceCut::Index(index))
+                            if Self::hourly_inputs_valid(&receipt.original_rate, index, key.0)
+                    )
+                } else {
                     Self::settlement_inputs_valid(
                         &receipt.original_rate,
                         receipt.price_cut.as_ref(),
-                        key.0
-                    ),
-                    "Invalid original funding settlement inputs"
-                );
+                        key.0,
+                    )
+                };
+                anyhow::ensure!(inputs_valid, "Invalid original funding settlement inputs");
             }
 
             if let Some(window) = self.window {
@@ -1278,8 +1656,23 @@ impl FundingOwner {
                 "original first funding boundary is missing"
             );
         }
+        let mut missed_keys = BTreeSet::new();
+        for missed in &checkpoint.missed {
+            let key = (missed.boundary, missed.instrument_id);
+            anyhow::ensure!(
+                hourly.is_some_and(|hourly| missed.boundary <= hourly.settled_through)
+                    && missed.boundary.as_u64().is_multiple_of(HOUR_NS)
+                    && missed.instrument_id.venue == self.venue
+                    && !missed.positions.is_empty()
+                    && !applied.contains_key(&key)
+                    && missed_keys.insert(key),
+                "invalid missed funding record"
+            );
+        }
         self.pending = pending;
         self.applied = applied;
+        self.hourly = hourly;
+        self.missed = checkpoint.missed;
         Ok(())
     }
     fn validate_adjustment_coverage(&self, positions: &[Position]) -> anyhow::Result<()> {
