@@ -141,6 +141,7 @@ pub struct FundingWindow {
 
 const HOUR_NS: u64 = 3_600_000_000_000;
 const HOURLY_INPUT_AGE_NS: u64 = 5_000_000_000;
+const HOURLY_CONTEXT_AGE_NS: u64 = 60_000_000_000;
 
 /// Clock-driven settlement of every open position at each whole hour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -432,6 +433,8 @@ impl FundingOwner {
             && index.value.as_decimal() > Decimal::ZERO
             && index.ts_event <= boundary
             && index.ts_init <= boundary
+            && boundary.as_u64() - rate.ts_init.as_u64() <= HOURLY_CONTEXT_AGE_NS
+            && boundary.as_u64() - index.ts_init.as_u64() <= HOURLY_CONTEXT_AGE_NS
     }
 
     fn hourly_context(&mut self, instrument: InstrumentId) -> anyhow::Result<&mut HourlyContext> {
@@ -497,6 +500,12 @@ impl FundingOwner {
         let context = self.hourly_context(instrument)?;
         Self::observe(context, ts_init);
         Ok(())
+    }
+
+    /// Returns whether a sealed hour waits for settlement on a certain owner.
+    #[must_use]
+    pub fn hourly_settling(&self) -> bool {
+        self.poisoned.is_none() && self.hourly_seal.is_some()
     }
 
     /// Returns the next whole hour when it is due at the supplied clock.

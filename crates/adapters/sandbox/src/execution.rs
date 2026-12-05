@@ -141,6 +141,17 @@ impl SandboxFundingHandle {
             .map_err(|_| anyhow::anyhow!("native funding owner is borrowed"))?
             .checkpoint(self.account_id)
     }
+
+    /// Returns whether a capture refusal is transient because an hourly boundary is settling.
+    #[must_use]
+    pub fn hourly_settling(&self) -> bool {
+        self.funding.in_flight.get()
+            || self
+                .funding
+                .owner
+                .try_borrow()
+                .map_or(true, |owner| owner.hourly_settling())
+    }
 }
 
 /// Full original maintenance lifecycle and native matching ID state for dormant restoration.

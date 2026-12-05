@@ -248,6 +248,15 @@ impl Hourly {
         self.client.funding_checkpoint().unwrap().unwrap()
     }
 
+    fn context(&mut self, at: u64, rate: Decimal) {
+        self.at(at);
+        let (eth, btc) = (self.eth.id(), self.btc.id());
+        self.rate(eth, rate);
+        self.rate(btc, rate);
+        self.oracle(eth, "4100.00");
+        self.oracle(btc, "4000.00");
+    }
+
     fn live(&mut self, at: u64) {
         self.at(at);
         let (eth, btc) = (self.eth.id(), self.btc.id());
@@ -276,12 +285,7 @@ async fn hourly_funding_settles_open_positions_from_latest_live_context() {
         10 * HOUR
     );
 
-    hourly.at(10 * HOUR + 100 * SECOND);
-    hourly.rate(eth, Decimal::new(1, 4));
-    hourly.rate(btc, Decimal::new(1, 4));
-    hourly.at(10 * HOUR + 200 * SECOND);
-    hourly.oracle(eth, "4100.00");
-    hourly.oracle(btc, "4000.00");
+    hourly.context(11 * HOUR - 30 * SECOND, Decimal::new(1, 4));
     hourly.live(11 * HOUR - SECOND);
     let before = hourly.balance();
 
@@ -294,6 +298,7 @@ async fn hourly_funding_settles_open_positions_from_latest_live_context() {
     assert_eq!(hourly.funding(btc), vec![usdt("0.00800000")]);
     assert_eq!(hourly.balance(), before + usdt("0.00390000"));
 
+    hourly.context(12 * HOUR - 20 * SECOND, Decimal::new(1, 4));
     hourly.live(12 * HOUR - 2 * SECOND);
     hourly.live(12 * HOUR);
     assert_eq!(hourly.checkpoint().receipts().len(), 4);
@@ -303,6 +308,8 @@ async fn hourly_funding_settles_open_positions_from_latest_live_context() {
     );
 
     hourly.at(12 * HOUR + 10 * SECOND);
+    hourly.rate(eth, Decimal::new(5, 4));
+    hourly.context(13 * HOUR - 30 * SECOND, Decimal::new(1, 4));
     hourly.rate(eth, Decimal::new(2, 4));
     hourly.live(13 * HOUR - SECOND);
     hourly.at(13 * HOUR);
@@ -399,7 +406,7 @@ async fn hourly_funding_restore_refuses_changed_schedule_receipts_and_missed_rec
     let mut hourly = Hourly::new(10 * HOUR + SECOND).await;
     let eth = hourly.eth.id();
     hourly.order(eth, OrderSide::Buy, "0.010");
-    hourly.at(10 * HOUR + 100 * SECOND);
+    hourly.at(11 * HOUR - 30 * SECOND);
     hourly.rate(eth, Decimal::new(1, 4));
     hourly.oracle(eth, "4100.00");
     hourly.live(11 * HOUR - SECOND);
@@ -422,6 +429,12 @@ async fn hourly_funding_restore_refuses_changed_schedule_receipts_and_missed_rec
     let mut late_oracle = original.clone();
     late_oracle["receipts"][0]["price_cut"]["Index"]["ts_event"] = (11 * HOUR + 1).into();
     assert!(restore(late_oracle).is_err());
+
+    let mut stale_oracle = original.clone();
+    stale_oracle["receipts"][0]["price_cut"]["Index"]["ts_event"] =
+        (11 * HOUR - 61 * SECOND).into();
+    stale_oracle["receipts"][0]["price_cut"]["Index"]["ts_init"] = (11 * HOUR - 61 * SECOND).into();
+    assert!(restore(stale_oracle).is_err());
 
     let mut future_missed = original.clone();
     future_missed["missed"][0]["boundary"] = (13 * HOUR).into();
