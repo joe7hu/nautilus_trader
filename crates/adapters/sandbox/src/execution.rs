@@ -65,8 +65,8 @@ use nautilus_execution::{
 use nautilus_model::{
     accounts::{Account, AccountAny, MarginAccount, margin_model::MarginModelHandle},
     data::{
-        Bar, FundingRateUpdate, InstrumentClose, InstrumentStatus, OrderBookDeltas, QuoteTick,
-        TradeTick,
+        Bar, FundingRateUpdate, IndexPriceUpdate, InstrumentClose, InstrumentStatus,
+        OrderBookDeltas, QuoteTick, TradeTick,
     },
     enums::{AccountType, AggressorSide, BookType, OmsType, PositionAdjustmentType},
     events::{
@@ -379,6 +379,8 @@ struct RegisteredHandlers {
     close_handler: ShareableMessageHandler,
     funding_pattern: MStr<Pattern>,
     funding_handler: TypedHandler<FundingRateUpdate>,
+    index_pattern: MStr<Pattern>,
+    index_handler: TypedHandler<IndexPriceUpdate>,
     position_pattern: MStr<Pattern>,
     position_handler: TypedHandler<PositionEvent>,
 }
@@ -642,6 +644,10 @@ impl SandboxExecutionClient {
     ///
     /// Returns an error if the client is active, an original order is still open, a market
     /// allocation is foreign or incomplete, or the account or profile differs from the original.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a matching engine created for a restored instrument is missing.
     pub fn restore_account_quote_only(&mut self) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.restored.get()
@@ -811,6 +817,37 @@ impl SandboxExecutionClient {
         Ok(())
     }
 
+    /// Enables clock-driven funding of every open position at each whole hour before the client starts.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an active, frozen, cash, bounded or non-hourly venue profile.
+    pub fn enable_hourly_funding(&self) -> anyhow::Result<()> {
+        let funding = self.inner.borrow().funding.clone();
+        anyhow::ensure!(
+            !funding.enabled.get()
+                && !self.core.borrow().is_started()
+                && !self.core.borrow().is_connected()
+                && self
+                    .cache
+                    .borrow()
+                    .account(&self.config.account_id)
+                    .is_none()
+                && self.config.account_type == AccountType::Margin
+                && !self.config.frozen_account
+                && self.config.execution_deadline_ns.is_none()
+                && self.config.expected_funding_ns.is_none(),
+            "unsupported native hourly funding profile"
+        );
+        let now = self.clock.borrow().timestamp_ns();
+        let mut owner = funding.owner.borrow_mut();
+        owner.bind_window(None)?;
+        owner.bind_hourly(now)?;
+        drop(owner);
+        funding.enabled.set(true);
+        Ok(())
+    }
+
     /// Queues an original native funding update on an explicitly enabled client.
     ///
     /// # Errors
@@ -819,7 +856,30 @@ impl SandboxExecutionClient {
     pub fn process_funding_rate(&self, update: FundingRateUpdate) -> anyhow::Result<()> {
         let funding = self.inner.borrow().funding.clone();
         anyhow::ensure!(funding.enabled.get(), "native funding is disabled");
+        if funding.hourly() {
+            SandboxFunding::schedule(&self.inner);
+            funding.owner.borrow_mut().observe_rate(update)?;
+            SandboxFunding::schedule(&self.inner);
+            return Ok(());
+        }
         funding.owner.borrow_mut().queue_live(update)?;
+        SandboxFunding::schedule(&self.inner);
+        Ok(())
+    }
+
+    /// Records an original oracle price on a client that settles funding every whole hour.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a client without hourly funding or a foreign oracle.
+    pub fn process_index_price(&self, update: IndexPriceUpdate) -> anyhow::Result<()> {
+        let funding = self.inner.borrow().funding.clone();
+        anyhow::ensure!(
+            funding.enabled.get() && funding.hourly(),
+            "native hourly funding is disabled"
+        );
+        SandboxFunding::schedule(&self.inner);
+        funding.owner.borrow_mut().observe_index(update)?;
         SandboxFunding::schedule(&self.inner);
         Ok(())
     }
@@ -983,9 +1043,32 @@ impl SandboxExecutionClient {
                     && let Some(inner) = inner.upgrade()
                 {
                     let funding = inner.borrow().funding.clone();
-                    if funding.enabled.get() && funding.active.get() {
+                    if funding.enabled.get() && funding.active.get() && funding.hourly() {
+                        SandboxFunding::schedule(&inner);
+                        if let Err(e) = funding.owner.borrow_mut().observe_rate(*update) {
+                            log::error!("Native hourly funding rate rejected: {e}");
+                        }
+                        SandboxFunding::schedule(&inner);
+                    } else if funding.enabled.get() && funding.active.get() {
                         if let Err(e) = funding.owner.borrow_mut().queue_live(*update) {
                             log::error!("Native funding update rejected: {e}");
+                        }
+                        SandboxFunding::schedule(&inner);
+                    }
+                }
+            })
+        };
+        let index_handler = {
+            let inner = inner_weak.clone();
+            TypedHandler::from(move |update: &IndexPriceUpdate| {
+                if update.instrument_id.venue == venue
+                    && let Some(inner) = inner.upgrade()
+                {
+                    let funding = inner.borrow().funding.clone();
+                    if funding.enabled.get() && funding.active.get() && funding.hourly() {
+                        SandboxFunding::schedule(&inner);
+                        if let Err(e) = funding.owner.borrow_mut().observe_index(*update) {
+                            log::error!("Native hourly funding oracle rejected: {e}");
                         }
                         SandboxFunding::schedule(&inner);
                     }
@@ -1024,6 +1107,7 @@ impl SandboxExecutionClient {
         let close_pattern: MStr<Pattern> = format!("data.close.{venue}.*").into();
         let position_pattern: MStr<Pattern> = "events.position.*".into();
         let funding_pattern: MStr<Pattern> = format!("data.funding_rates.{venue}.*").into();
+        let index_pattern: MStr<Pattern> = format!("data.index_prices.{venue}.*").into();
 
         msgbus::subscribe_book_deltas(deltas_pattern, deltas_handler.clone(), Some(10));
         msgbus::subscribe_quotes(quote_pattern, quote_handler.clone(), Some(10));
@@ -1033,6 +1117,7 @@ impl SandboxExecutionClient {
         msgbus::subscribe_instrument_close(close_pattern, close_handler.clone(), Some(10));
         msgbus::subscribe_position_events(position_pattern, position_handler.clone(), Some(10));
         msgbus::subscribe_funding_rates(funding_pattern, funding_handler.clone(), Some(10));
+        msgbus::subscribe_index_prices(index_pattern, index_handler.clone(), Some(10));
 
         *self.handlers.borrow_mut() = Some(RegisteredHandlers {
             deltas_pattern,
@@ -1049,6 +1134,8 @@ impl SandboxExecutionClient {
             close_handler,
             funding_pattern,
             funding_handler,
+            index_pattern,
+            index_handler,
             position_pattern,
             position_handler,
         });
@@ -1068,6 +1155,7 @@ impl SandboxExecutionClient {
             msgbus::unsubscribe_any(handlers.status_pattern, &handlers.status_handler);
             msgbus::unsubscribe_instrument_close(handlers.close_pattern, &handlers.close_handler);
             msgbus::unsubscribe_funding_rates(handlers.funding_pattern, &handlers.funding_handler);
+            msgbus::unsubscribe_index_prices(handlers.index_pattern, &handlers.index_handler);
             msgbus::unsubscribe_position_events(
                 handlers.position_pattern,
                 &handlers.position_handler,
@@ -1372,6 +1460,7 @@ impl SandboxExecutionClient {
             return SandboxInner::schedule_maintenance_quote(&self.inner, *quote);
         }
         SandboxFunding::schedule(&self.inner);
+        SandboxFunding::observe_market(&self.inner, quote.instrument_id, quote.ts_init);
         if !self
             .inner
             .borrow()
@@ -2081,9 +2170,84 @@ struct SandboxFunding {
 }
 
 impl SandboxFunding {
+    fn hourly(&self) -> bool {
+        self.owner
+            .try_borrow()
+            .is_ok_and(|owner| owner.hourly().is_some())
+    }
+
+    fn observe_market(
+        inner: &Rc<RefCell<SandboxInner>>,
+        instrument: InstrumentId,
+        ts_init: UnixNanos,
+    ) {
+        let funding = inner.borrow().funding.clone();
+        if funding.enabled.get()
+            && funding.active.get()
+            && funding.hourly()
+            && let Err(e) = funding
+                .owner
+                .borrow_mut()
+                .observe_market(instrument, ts_init)
+        {
+            log::error!("Native hourly funding observation rejected: {e}");
+        }
+    }
+
+    fn schedule_hourly(inner: &Rc<RefCell<SandboxInner>>) {
+        let funding = inner.borrow().funding.clone();
+        let now = funding.publisher.clock.borrow().timestamp_ns();
+        if funding.owner.borrow_mut().seal_hour(now).is_none() {
+            Self::arm_next(inner);
+            return;
+        }
+        funding.in_flight.set(true);
+        let generation = funding.generation.get();
+        let weak = Rc::downgrade(inner);
+        let callback: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_| {
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            let funding = inner.borrow().funding.clone();
+            if !funding.active.get() || funding.generation.get() != generation {
+                return;
+            }
+            let progress = funding
+                .owner
+                .borrow_mut()
+                .process_hourly(&funding.publisher);
+            funding.in_flight.set(false);
+            if matches!(progress, FundingProgress::Applied | FundingProgress::Empty) {
+                Self::schedule(&inner);
+            } else {
+                log::error!("Native hourly funding boundary unresolved: {progress:?}");
+            }
+        });
+        let event = TimeEvent::new(
+            funding_timer_name(funding.publisher.account_id()).into(),
+            UUID4::new(),
+            now,
+            now,
+        );
+        let message = ExecutionEvent::FundingBoundary(TimeEventMessage::new(
+            event,
+            TimeEventCallback::from(callback),
+        ));
+
+        if let Some(sender) = try_get_exec_event_sender()
+            && let Err(e) = sender.send(message)
+        {
+            log::error!("Native funding barrier unavailable: {e}");
+        }
+    }
+
     fn schedule(inner: &Rc<RefCell<SandboxInner>>) {
         let funding = inner.borrow().funding.clone();
         if !funding.enabled.get() || !funding.active.get() || funding.in_flight.get() {
+            return;
+        }
+        if funding.hourly() {
+            Self::schedule_hourly(inner);
             return;
         }
         let now = funding.publisher.clock.borrow().timestamp_ns();
@@ -3422,6 +3586,7 @@ impl SandboxInner {
             return;
         }
         SandboxFunding::schedule(inner);
+        SandboxFunding::observe_market(inner, quote.instrument_id, quote.ts_init);
         if !inner
             .borrow()
             .execution_open(quote.instrument_id, Some(quote.ts_init.max(quote.ts_event)))

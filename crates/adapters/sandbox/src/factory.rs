@@ -199,6 +199,43 @@ impl SandboxExecutionClientFactory {
         client.restore_account_quote_only()?;
         Ok(Box::new(client))
     }
+
+    /// Creates a restored multi-market margin client that settles funding every whole hour.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a checkpoint without an hourly schedule or a mismatched original cut.
+    pub fn create_restored_hourly_account(
+        &self,
+        trader_id: TraderId,
+        name: &str,
+        config: &SandboxExecutionClientConfig,
+        cache: Rc<RefCell<Cache>>,
+        checkpoint: FundingCheckpoint,
+    ) -> anyhow::Result<(Box<dyn ExecutionClient>, SandboxFundingHandle)> {
+        anyhow::ensure!(
+            checkpoint.hourly().is_some(),
+            "hourly funding checkpoint required"
+        );
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(LiveClock::default()));
+        let core = ExecutionClientCore::new(
+            trader_id,
+            ClientId::from(name),
+            config.venue,
+            config.oms_type,
+            config.account_id,
+            config.account_type,
+            config.base_currency,
+            cache.clone(),
+        );
+        let mut client = SandboxExecutionClient::new(core, config.clone(), clock, cache);
+        client.restore_account_quote_only()?;
+        client.restore_funding(checkpoint)?;
+        let handle = client
+            .funding_handle()
+            .ok_or_else(|| anyhow::anyhow!("native funding capture unavailable"))?;
+        Ok((Box::new(client), handle))
+    }
 }
 
 impl SimulatedExecutionClientFactory for SandboxExecutionClientFactory {
