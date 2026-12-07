@@ -202,6 +202,20 @@ impl IdsGenerator {
     /// Returns an error for missing, foreign or noncontiguous venue allocations.
     pub fn restore_quote_only_allocations(&mut self, orders: &[OrderAny]) -> anyhow::Result<()> {
         anyhow::ensure!(
+            orders.iter().all(OrderAny::is_closed),
+            "native original allocation still active"
+        );
+        self.restore_allocations(orders)
+    }
+
+    /// Restores deterministic allocations from complete original quote-only orders whose
+    /// open orders are already accepted by the venue.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for missing, foreign or noncontiguous venue allocations.
+    pub fn restore_allocations(&mut self, orders: &[OrderAny]) -> anyhow::Result<()> {
+        anyhow::ensure!(
             !self.use_random_ids
                 && self.oms_type == OmsType::Netting
                 && self.position_count == 0
@@ -212,7 +226,6 @@ impl IdsGenerator {
         let mut allocations = Vec::new();
 
         for order in orders {
-            anyhow::ensure!(order.is_closed(), "native original allocation still active");
             if let Some(id) = order.venue_order_id() {
                 let index = id
                     .as_str()

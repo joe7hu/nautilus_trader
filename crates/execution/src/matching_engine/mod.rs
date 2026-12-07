@@ -3008,72 +3008,113 @@ impl OrderMatchingEngine {
         Ok(())
     }
 
-    /// Restores one terminal opening and its original terminal reduce-only IOC close.
+    /// Restores original single-instrument round trips: limit openings, their terminal
+    /// reduce-only IOC closes and at most one open opening placed after every other order.
     ///
     /// # Errors
     ///
     /// Returns an error for unsupported, unresolved or differently scoped original history.
-    pub fn restore_quote_only_terminal_close(
+    pub fn restore_quote_only_round_trips(
         &mut self,
         orders: &[OrderAny],
         account_id: AccountId,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             matches!(self.account_type, AccountType::Cash | AccountType::Margin)
-                && orders.len() == 2,
-            "terminal close restoration requires two original orders"
+                && orders
+                    .iter()
+                    .all(|o| matches!(o.order_type(), OrderType::Limit | OrderType::Market)),
+            "round trip restoration requires original limit openings and market closes"
         );
-        let opening = orders
+        let (openings, closes): (Vec<_>, Vec<_>) = orders
             .iter()
-            .find(|o| o.order_type() == OrderType::Limit)
-            .ok_or_else(|| anyhow::anyhow!("original terminal opening unavailable"))?;
-        let close = orders
+            .partition(|o| o.order_type() == OrderType::Limit);
+        let open: Vec<OrderAny> = openings
             .iter()
-            .find(|o| o.order_type() == OrderType::Market)
-            .ok_or_else(|| anyhow::anyhow!("original terminal close unavailable"))?;
-        let cache = self.cache.borrow();
+            .filter(|o| !o.is_closed())
+            .map(|o| (*o).clone())
+            .collect();
+        let first = openings
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("original round trip opening unavailable"))?;
         anyhow::ensure!(
-            opening.is_closed()
-                && (self.account_type != AccountType::Cash
-                    || opening.order_side() == OrderSide::Buy)
-                && opening.filled_qty().is_positive()
-                && !opening.is_reduce_only()
-                && close.instrument_id() == self.instrument.id()
-                && (close.account_id() == Some(account_id)
-                    || (close.status() == OrderStatus::Denied && close.account_id().is_none()))
-                && close.trader_id() == opening.trader_id()
-                && close.strategy_id() == opening.strategy_id()
-                && close.order_side() != opening.order_side()
-                && close.time_in_force() == TimeInForce::Ioc
-                && close.is_reduce_only()
-                && !close.is_quote_quantity()
-                && close.is_closed()
-                && (close.venue_order_id().is_some()
-                    || matches!(close.status(), OrderStatus::Denied | OrderStatus::Rejected))
-                && close.contingency_type().is_none()
-                && !close.is_emulated()
-                && close.quantity().precision == self.instrument.size_precision()
-                && close.quantity() <= opening.filled_qty()
-                && close.filled_qty() <= close.quantity()
-                && cache.position_id(&opening.client_order_id()).is_some()
-                && cache.position_id(&opening.client_order_id())
-                    == cache.position_id(&close.client_order_id()),
-            "unsupported original terminal close history"
+            open.len() <= 1
+                && open.iter().all(|current| orders.iter().all(|o| {
+                    o.client_order_id() == current.client_order_id()
+                        || o.ts_last() < current.ts_init()
+                })),
+            "only the latest original opening may remain open"
         );
-        drop(cache);
-        self.restore_quote_only_limit_orders(std::slice::from_ref(opening), account_id)?;
-        let executions = orders
-            .iter()
-            .flat_map(|o| o.events())
-            .filter(|event| matches!(event, OrderEventAny::Filled(_)))
-            .count();
-
-        if self.account_type == AccountType::Margin {
-            self.ids_generator.restore_quote_only_allocations(orders)?;
-        } else {
-            self.ids_generator.restore_execution_count(executions);
+        let cache = self.cache.borrow();
+        for opening in &openings {
+            anyhow::ensure!(
+                opening.instrument_id() == self.instrument.id()
+                    && opening.trader_id() == first.trader_id()
+                    && opening.strategy_id() == first.strategy_id()
+                    && opening.time_in_force() == TimeInForce::Gtc
+                    && (self.account_type != AccountType::Cash
+                        || opening.order_side() == OrderSide::Buy)
+                    && !opening.is_reduce_only()
+                    && !opening.is_quote_quantity()
+                    && opening.contingency_type().is_none()
+                    && !opening.is_emulated()
+                    && opening.quantity().precision == self.instrument.size_precision()
+                    && opening
+                        .price()
+                        .is_some_and(|p| p.precision == self.instrument.price_precision())
+                    && opening.filled_qty() <= opening.quantity()
+                    && (!opening.is_closed()
+                        || (opening.account_id() == Some(account_id)
+                            && opening.venue_order_id().is_some()
+                            && matches!(
+                                opening.status(),
+                                OrderStatus::Filled | OrderStatus::Canceled
+                            ))
+                        || (matches!(
+                            opening.status(),
+                            OrderStatus::Denied | OrderStatus::Rejected
+                        ) && opening.filled_qty().is_zero())),
+                "unsupported original round trip opening"
+            );
         }
-        Ok(())
+        for close in &closes {
+            let position = cache.position_id(&close.client_order_id());
+            let opened = openings
+                .iter()
+                .filter(|o| {
+                    o.order_side() != close.order_side()
+                        && position.is_some()
+                        && cache.position_id(&o.client_order_id()) == position
+                })
+                .fold(rust_decimal::Decimal::ZERO, |total, o| {
+                    total + o.filled_qty().as_decimal()
+                });
+            anyhow::ensure!(
+                close.instrument_id() == self.instrument.id()
+                    && (close.account_id() == Some(account_id)
+                        || (close.status() == OrderStatus::Denied && close.account_id().is_none()))
+                    && close.trader_id() == first.trader_id()
+                    && close.strategy_id() == first.strategy_id()
+                    && close.time_in_force() == TimeInForce::Ioc
+                    && close.is_reduce_only()
+                    && !close.is_quote_quantity()
+                    && close.is_closed()
+                    && (close.venue_order_id().is_some()
+                        || matches!(close.status(), OrderStatus::Denied | OrderStatus::Rejected))
+                    && close.contingency_type().is_none()
+                    && !close.is_emulated()
+                    && close.quantity().precision == self.instrument.size_precision()
+                    && close.quantity().as_decimal() <= opened
+                    && close.filled_qty() <= close.quantity(),
+                "unsupported original terminal close history"
+            );
+        }
+        drop(cache);
+        self.restore_quote_only_limit_orders(&open, account_id)?;
+        for order in orders {
+            self.account_ids.insert(order.trader_id(), account_id);
+        }
+        self.ids_generator.restore_allocations(orders)
     }
 
     /// Restores an account market's terminal immediate-or-cancel order history.

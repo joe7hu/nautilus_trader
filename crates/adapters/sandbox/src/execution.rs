@@ -580,15 +580,12 @@ impl SandboxExecutionClient {
                 .iter()
                 .map(|o| (*o).clone())
                 .collect::<Vec<_>>();
-            anyhow::ensure!(
-                orders.len()
-                    <= if let Some(owner) = self.inner.borrow().maintenance.as_ref() {
-                        3 + usize::from(owner.checkpoint().operator_close().is_some())
-                    } else {
-                        2
-                    },
-                "restoration exceeds the original bounded order history"
-            );
+            if let Some(owner) = self.inner.borrow().maintenance.as_ref() {
+                anyhow::ensure!(
+                    orders.len() <= 3 + usize::from(owner.checkpoint().operator_close().is_some()),
+                    "restoration exceeds the original bounded order history"
+                );
+            }
             let instrument = orders
                 .first()
                 .map(|order| cache.try_instrument(&order.instrument_id()).cloned())
@@ -635,11 +632,7 @@ impl SandboxExecutionClient {
             let mut inner = self.inner.borrow_mut();
             inner.ensure_matching_engine(&instrument);
             let engine = inner.matching_engines.get_mut(&instrument.id()).unwrap();
-            if orders.len() == 2 {
-                engine.restore_quote_only_terminal_close(&orders, account_id)?;
-            } else {
-                engine.restore_quote_only_limit_orders(&orders, account_id)?;
-            }
+            engine.restore_quote_only_round_trips(&orders, account_id)?;
         }
         self.inner.borrow_mut().balances = account
             .balances()

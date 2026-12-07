@@ -8143,7 +8143,7 @@ fn restored_cash_close_preserves_originals_and_refuses_unsupported_history(#[cas
             .apply(TestOrderEventStubs::accepted(
                 order,
                 account_id,
-                format!("VENUE-{index}").as_str().into(),
+                format!("BINANCE-0-{}", index + 1).as_str().into(),
             ))
             .unwrap();
 
@@ -8210,6 +8210,259 @@ fn restored_cash_close_preserves_originals_and_refuses_unsupported_history(#[cas
         &close
     );
     assert!(!context.client.is_connected());
+}
+
+#[rstest]
+#[case::cash_two_round_trips(false, 0)]
+#[case::cash_resting_latest_opening(false, 1)]
+#[case::cash_two_open_openings(false, 2)]
+#[case::cash_open_opening_before_close(false, 3)]
+#[case::cash_close_exceeds_opened(false, 4)]
+#[case::cash_close_on_foreign_position(false, 5)]
+#[case::margin_two_round_trips(true, 0)]
+#[case::margin_resting_latest_opening(true, 1)]
+#[case::margin_allocation_gap(true, 6)]
+#[tokio::test]
+async fn restored_round_trips_continue_and_refuse_unsupported_history(
+    #[case] margin: bool,
+    #[case] challenge: u8,
+) {
+    *msgbus::get_message_bus().borrow_mut() = MessageBus::default();
+    let account_id = AccountId::from("BINANCE-001");
+    let position_id = PositionId::from("ORIGINAL-POSITION");
+    let (instrument, quantity, price, currency, collateral): (InstrumentAny, _, _, _, _) = if margin
+    {
+        (
+            crypto_perpetual_ethusdt().into(),
+            Quantity::from("0.010"),
+            Price::from("4000.00"),
+            Currency::USDT(),
+            Money::from("10000 USDT"),
+        )
+    } else {
+        let mut definition = currency_pair_btcusdt();
+        definition.size_precision = 5;
+        definition.size_increment = Quantity::from("0.00001");
+        (
+            definition.into(),
+            Quantity::from("0.00100"),
+            Price::from("82600.01"),
+            Currency::USDT(),
+            Money::from("10000 USDT"),
+        )
+    };
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    cache
+        .borrow_mut()
+        .add_instrument(instrument.clone())
+        .unwrap();
+    let state = AccountState::new(
+        account_id,
+        if margin {
+            AccountType::Margin
+        } else {
+            AccountType::Cash
+        },
+        vec![AccountBalance::new(
+            collateral,
+            Money::zero(currency),
+            collateral,
+        )],
+        vec![],
+        false,
+        UUID4::new(),
+        1.into(),
+        1.into(),
+        margin.then_some(currency),
+    );
+    let mut account = AccountAny::from_events(&[state]).unwrap();
+    if margin {
+        account.set_calculate_account_state(true);
+    }
+    cache.borrow_mut().add_account(account).unwrap();
+    let opening = |id: &str, ts: u64| {
+        OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Buy)
+            .quantity(quantity)
+            .price(price)
+            .time_in_force(TimeInForce::Gtc)
+            .client_order_id(id.into())
+            .ts_init(ts.into())
+            .build()
+    };
+    let close = |id: &str, ts: u64, size: Quantity| {
+        OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Sell)
+            .quantity(size)
+            .time_in_force(TimeInForce::Ioc)
+            .reduce_only(true)
+            .client_order_id(id.into())
+            .ts_init(ts.into())
+            .build()
+    };
+    let accept = |order: &mut OrderAny, venue: &str| {
+        let submitted = TestOrderEventStubs::submitted(order, account_id);
+        order.apply(submitted).unwrap();
+        let accepted = TestOrderEventStubs::accepted(order, account_id, venue.into());
+        order.apply(accepted).unwrap();
+    };
+    let fill = |order: &mut OrderAny, ts: u64| {
+        let filled = TestOrderEventStubs::filled(
+            order,
+            &instrument,
+            Some(format!("ORIGINAL-TRADE-{ts}").as_str().into()),
+            Some(position_id),
+            Some(price),
+            Some(order.quantity()),
+            Some(LiquiditySide::Taker),
+            Some(Money::zero(currency)),
+            Some(ts.into()),
+            Some(account_id),
+        );
+        order.apply(filled).unwrap();
+    };
+    let doubled = Quantity::from(if margin { "0.030" } else { "0.00300" });
+    let mut orders = Vec::new();
+    let mut first = opening("ORIGINAL-OPEN-1", 10);
+    accept(&mut first, "BINANCE-0-1");
+    fill(&mut first, 11);
+    orders.push((first, position_id));
+    let mut first_close = close(
+        "ORIGINAL-CLOSE-1",
+        20,
+        if challenge == 4 { doubled } else { quantity },
+    );
+    accept(&mut first_close, "BINANCE-0-2");
+    fill(&mut first_close, 21);
+    orders.push((
+        first_close,
+        if challenge == 5 {
+            PositionId::from("FOREIGN-POSITION")
+        } else {
+            position_id
+        },
+    ));
+    let mut second = opening("ORIGINAL-OPEN-2", if challenge == 3 { 15 } else { 30 });
+    accept(&mut second, "BINANCE-0-3");
+    if matches!(challenge, 1..=3) {
+        second.set_liquidity_side(LiquiditySide::Maker);
+    } else {
+        fill(&mut second, 31);
+    }
+    orders.push((second, position_id));
+    if challenge == 2 {
+        let mut third = opening("ORIGINAL-OPEN-3", 40);
+        accept(&mut third, "BINANCE-0-4");
+        third.set_liquidity_side(LiquiditySide::Maker);
+        orders.push((third, position_id));
+    }
+    if margin && matches!(challenge, 0 | 6) {
+        let mut second_close = close("ORIGINAL-CLOSE-2", 40, quantity);
+        accept(
+            &mut second_close,
+            if challenge == 6 {
+                "BINANCE-0-5"
+            } else {
+                "BINANCE-0-4"
+            },
+        );
+        fill(&mut second_close, 41);
+        orders.push((second_close, position_id));
+    }
+    for (order, position) in &orders {
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), Some(*position), None, false)
+            .unwrap();
+    }
+    let originals: Vec<_> = orders.iter().map(|(order, _)| order.clone()).collect();
+    let clock = Rc::new(RefCell::new(TestClock::new()));
+    clock.borrow_mut().set_time(50.into());
+    let mut context = restore_cash_context(cache.clone(), clock, |config| {
+        if margin {
+            config.account_type = AccountType::Margin;
+            config.base_currency = Some(currency);
+            config.starting_balances = vec![collateral];
+        }
+    });
+    let result = context.client.restore_quote_only();
+    assert_eq!(result.is_ok(), challenge <= 1, "{result:?}");
+    for original in &originals {
+        assert_eq!(
+            cache.borrow().order(&original.client_order_id()).unwrap(),
+            original
+        );
+    }
+    if result.is_err() {
+        assert!(!context.client.is_connected());
+        return;
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    set_exec_event_sender(tx);
+    setup_account_state_handler(cache.clone());
+    context.client.connect().await.unwrap();
+    context.client.start().unwrap();
+    assert!(rx.try_recv().is_err());
+    let next = opening("NEXT-OPEN", 60);
+    if challenge == 0 {
+        submit_to_client(&context, next.trader_id(), &next);
+    }
+    context
+        .client
+        .process_quote_tick(&QuoteTick::new(
+            instrument.id(),
+            if margin {
+                Price::from("3999.99")
+            } else {
+                Price::from("82600.00")
+            },
+            price,
+            Quantity::from(if margin { "1.000" } else { "1.00000" }),
+            Quantity::from(if margin { "1.000" } else { "1.00000" }),
+            50.into(),
+            50.into(),
+        ))
+        .unwrap();
+    let events = apply_order_events_from_channel(&cache, &mut rx);
+    let filled = events
+        .iter()
+        .find_map(|event| match event {
+            OrderEventAny::Filled(fill) => Some(fill.clone()),
+            _ => None,
+        })
+        .expect("restored history continues with one fill");
+    let executions = originals
+        .iter()
+        .flat_map(|order| order.events())
+        .filter(|event| matches!(event, OrderEventAny::Filled(_)))
+        .count();
+    assert!(
+        filled
+            .trade_id
+            .as_str()
+            .ends_with(&format!("-{:03}", executions + 1))
+    );
+    let expected = if challenge == 0 {
+        next.client_order_id()
+    } else {
+        ClientOrderId::from("ORIGINAL-OPEN-2")
+    };
+    assert_eq!(filled.client_order_id, expected);
+    let allocated = originals
+        .iter()
+        .filter(|order| order.venue_order_id().is_some())
+        .count();
+    assert_eq!(
+        filled.venue_order_id.as_str(),
+        if challenge == 0 {
+            format!("BINANCE-0-{}", allocated + 1)
+        } else {
+            "BINANCE-0-3".to_owned()
+        }
+    );
+    context.client.stop().unwrap();
 }
 
 #[rstest]
