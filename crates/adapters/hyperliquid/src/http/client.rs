@@ -1313,41 +1313,80 @@ impl HyperliquidHttpClient {
     /// existing asset index, if any, because guessing one would route orders to
     /// the wrong asset.
     pub fn cache_instrument(&self, instrument: &InstrumentAny) {
-        let full_symbol = instrument.symbol().inner();
-        let coin = instrument.raw_symbol().inner();
+        self.cache_instrument_batch(std::slice::from_ref(instrument));
+    }
 
-        match instrument
-            .info()
-            .and_then(|info| info.get_u64(ASSET_INDEX_INFO_KEY))
-            .and_then(|value| u32::try_from(value).ok())
-        {
-            Some(asset_index) => self.asset_indices.rcu(|m| {
-                m.insert(full_symbol, asset_index);
-            }),
-            // vault tokens are synthesized locally to value balances and are never
-            // submitted, so the venue assigns them no asset index to carry
-            None if coin.starts_with(VAULT_TOKEN_PREFIX) => {}
-            // without an index we cannot address the asset on the wire, so a market we
-            // have never indexed is untradable rather than merely stale
-            None if self.asset_indices.get_cloned(&full_symbol).is_none() => log::warn!(
-                "Instrument '{full_symbol}' carries no '{ASSET_INDEX_INFO_KEY}' info value \
-                 and has no cached asset index; orders for it will be rejected"
-            ),
-            None => log::warn!(
-                "Instrument '{full_symbol}' carries no '{ASSET_INDEX_INFO_KEY}' info value; \
-                 leaving the cached asset index unchanged"
-            ),
+    /// Caches many instruments with one clone-and-swap per cache map.
+    ///
+    /// Each instrument is applied in order with the same rules as
+    /// [`Self::cache_instrument`], so caching a full venue universe costs one map
+    /// copy per cache instead of one per instrument.
+    pub fn cache_instrument_batch(&self, instruments: &[InstrumentAny]) {
+        let mut asset_indices = Vec::with_capacity(instruments.len());
+        let mut indexed_in_batch = ahash::AHashSet::new();
+        let mut typed = Vec::with_capacity(instruments.len());
+
+        for instrument in instruments {
+            let full_symbol = instrument.symbol().inner();
+            let coin = instrument.raw_symbol().inner();
+
+            match instrument
+                .info()
+                .and_then(|info| info.get_u64(ASSET_INDEX_INFO_KEY))
+                .and_then(|value| u32::try_from(value).ok())
+            {
+                Some(asset_index) => {
+                    asset_indices.push((full_symbol, asset_index));
+                    indexed_in_batch.insert(full_symbol);
+                }
+                // vault tokens are synthesized locally to value balances and are never
+                // submitted, so the venue assigns them no asset index to carry
+                None if coin.starts_with(VAULT_TOKEN_PREFIX) => {}
+                // without an index we cannot address the asset on the wire, so a market we
+                // have never indexed is untradable rather than merely stale
+                None if !indexed_in_batch.contains(&full_symbol)
+                    && self.asset_indices.get_cloned(&full_symbol).is_none() =>
+                {
+                    log::warn!(
+                        "Instrument '{full_symbol}' carries no '{ASSET_INDEX_INFO_KEY}' info value \
+                         and has no cached asset index; orders for it will be rejected"
+                    );
+                }
+                None => log::warn!(
+                    "Instrument '{full_symbol}' carries no '{ASSET_INDEX_INFO_KEY}' info value; \
+                     leaving the cached asset index unchanged"
+                ),
+            }
+
+            match HyperliquidProductType::from_symbol(full_symbol.as_str()) {
+                Ok(product_type) => typed.push((instrument, full_symbol, coin, product_type)),
+                Err(_) => log::warn!("Unable to determine product type for symbol: {full_symbol}"),
+            }
+        }
+
+        if !asset_indices.is_empty() {
+            self.asset_indices.rcu(|m| {
+                for (full_symbol, asset_index) in &asset_indices {
+                    m.insert(*full_symbol, *asset_index);
+                }
+            });
         }
 
         self.instruments.rcu(|m| {
-            m.insert(full_symbol, instrument.clone());
-            // HTTP responses only include coins, external code may lookup by coin
-            m.insert(coin, instrument.clone());
+            for instrument in instruments {
+                m.insert(instrument.symbol().inner(), instrument.clone());
+                // HTTP responses only include coins, external code may lookup by coin
+                m.insert(instrument.raw_symbol().inner(), instrument.clone());
+            }
         });
 
+        if typed.is_empty() {
+            return;
+        }
+
         // Composite key allows disambiguating same coin across PERP and SPOT
-        if let Ok(product_type) = HyperliquidProductType::from_symbol(full_symbol.as_str()) {
-            self.instruments_by_coin.rcu(|m| {
+        self.instruments_by_coin.rcu(|m| {
+            for &(instrument, full_symbol, coin, product_type) in &typed {
                 m.insert((coin, product_type), instrument.clone());
 
                 // Secondary alias key for two distinct callers:
@@ -1382,10 +1421,8 @@ impl HyperliquidHttpClient {
                         m.insert(key, instrument.clone());
                     }
                 }
-            });
-        } else {
-            log::warn!("Unable to determine product type for symbol: {full_symbol}");
-        }
+            }
+        });
     }
 
     fn get_or_create_instrument(
@@ -4565,7 +4602,9 @@ mod tests {
     }
 
     #[rstest]
-    fn test_cache_instrument_base_alias_first_write_wins_for_spot() {
+    fn test_cache_instrument_base_alias_first_write_wins_for_spot(
+        #[values(false, true)] batch: bool,
+    ) {
         // Two spot pairs share the base token "HYPE": the canonical pair is
         // cached first; a subsequent non-canonical pair must not overwrite the
         // base-token alias so lookups by "HYPE" keep resolving to the canonical
@@ -4615,8 +4654,12 @@ mod tests {
                 .unwrap(),
         );
 
-        client.cache_instrument(&canonical);
-        client.cache_instrument(&non_canonical);
+        if batch {
+            client.cache_instrument_batch(&[canonical, non_canonical]);
+        } else {
+            client.cache_instrument(&canonical);
+            client.cache_instrument(&non_canonical);
+        }
 
         let instruments_by_coin = client.instruments_by_coin.load();
         let by_base = instruments_by_coin
@@ -4742,16 +4785,37 @@ mod tests {
     }
 
     #[rstest]
-    fn test_cache_instrument_without_asset_index_info_retains_existing_index() {
+    fn test_cache_instrument_without_asset_index_info_retains_existing_index(
+        #[values(false, true)] batch: bool,
+    ) {
         // Guessing an index would route orders to the wrong asset, so an
         // instrument missing the info key must leave the map untouched.
         let client = HyperliquidHttpClient::new(HyperliquidEnvironment::Mainnet, 60, None).unwrap();
+        let instruments = [
+            perp_with_asset_index("NEW-USD-PERP", Some(42)),
+            perp_with_asset_index("NEW-USD-PERP", None),
+            perp_with_asset_index("OTHER-USD-PERP", None),
+        ];
 
-        client.cache_instrument(&perp_with_asset_index("NEW-USD-PERP", Some(42)));
-        client.cache_instrument(&perp_with_asset_index("NEW-USD-PERP", None));
-        client.cache_instrument(&perp_with_asset_index("OTHER-USD-PERP", None));
+        if batch {
+            client.cache_instrument_batch(&instruments);
+        } else {
+            for instrument in &instruments {
+                client.cache_instrument(instrument);
+            }
+        }
 
         assert_eq!(client.get_asset_index("NEW-USD-PERP"), Some(42));
         assert_eq!(client.get_asset_index("OTHER-USD-PERP"), None);
+        assert_eq!(
+            client
+                .instruments
+                .load()
+                .get(&Ustr::from("NEW-USD-PERP"))
+                .and_then(|instrument| instrument.info())
+                .and_then(|info| info.get_u64(ASSET_INDEX_INFO_KEY)),
+            None,
+            "the latest definition replaces the cached instrument",
+        );
     }
 }

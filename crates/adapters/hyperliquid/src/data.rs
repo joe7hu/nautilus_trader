@@ -1619,10 +1619,8 @@ fn cache_instruments(
         }
     });
 
-    for instrument in instruments {
-        http_client.cache_instrument(instrument);
-        ws_client.cache_instrument(instrument.clone());
-    }
+    http_client.cache_instrument_batch(instruments);
+    ws_client.cache_instrument_batch(instruments);
 }
 
 /// Rebuilds the `allDexsAssetCtxs` mapping from the HTTP client's cached instruments.

@@ -479,9 +479,7 @@ impl HyperliquidExecutionClient {
         } else {
             log::debug!("Initialized {} instruments", instruments.len());
 
-            for instrument in &instruments {
-                self.http_client.cache_instrument(instrument);
-            }
+            self.http_client.cache_instrument_batch(&instruments);
         }
 
         self.core.set_instruments_initialized();
@@ -2279,9 +2277,7 @@ impl HyperliquidExecutionClient {
             .await
             .unwrap_or_default();
 
-        for instrument in instruments {
-            ws_client.cache_instrument(instrument);
-        }
+        ws_client.cache_instrument_batch(&instruments);
 
         ws_client.connect().await?;
         if let Err(e) = ws_client

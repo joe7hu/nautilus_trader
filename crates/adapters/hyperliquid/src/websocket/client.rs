@@ -1292,13 +1292,25 @@ impl HyperliquidWebSocketClient {
     ///
     /// Any existing instrument with the same raw_symbol will be replaced.
     pub fn cache_instrument(&self, instrument: InstrumentAny) {
-        let coin = instrument.raw_symbol().inner();
-        self.instruments.insert(coin, instrument.clone());
+        self.cache_instrument_batch(std::slice::from_ref(&instrument));
+    }
+
+    /// Caches many instruments with one clone-and-swap of the instrument cache.
+    ///
+    /// Any existing instrument with the same raw_symbol will be replaced.
+    pub fn cache_instrument_batch(&self, instruments: &[InstrumentAny]) {
+        self.instruments.rcu(|m| {
+            for instrument in instruments {
+                m.insert(instrument.raw_symbol().inner(), instrument.clone());
+            }
+        });
 
         // Before connect() the handler isn't running; this send will fail and that's expected
         // because connect() replays the instruments via InitializeInstruments
         if let Ok(cmd_tx) = self.cmd_tx.try_read() {
-            let _ = cmd_tx.send(HandlerCommand::UpdateInstrument(instrument));
+            for instrument in instruments {
+                let _ = cmd_tx.send(HandlerCommand::UpdateInstrument(instrument.clone()));
+            }
         }
     }
 
