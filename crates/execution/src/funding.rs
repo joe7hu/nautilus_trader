@@ -1646,7 +1646,8 @@ impl FundingOwner {
                                     .positions
                                     .iter()
                                     .any(|position| position.id == adjustment.position_id
-                                        && position.adjustments.contains(adjustment)),
+                                        && (position.adjustments.contains(adjustment)
+                                            || position.ts_opened > adjustment.ts_event)),
                             "funding adjustment missing from original position"
                         );
                     }

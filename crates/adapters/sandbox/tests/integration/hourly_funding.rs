@@ -461,6 +461,42 @@ async fn hourly_funding_restore_refuses_changed_schedule_receipts_and_missed_rec
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn hourly_funding_restores_a_position_reopened_after_its_settlement() {
+    let mut hourly = Hourly::new(10 * HOUR + SECOND).await;
+    let eth = hourly.eth.id();
+    hourly.order(eth, OrderSide::Buy, "0.010");
+    hourly.at(11 * HOUR - 30 * SECOND);
+    hourly.rate(eth, Decimal::new(1, 4));
+    hourly.oracle(eth, "4100.00");
+    hourly.live(11 * HOUR - SECOND);
+    hourly.live(11 * HOUR);
+    assert_eq!(hourly.funding(eth).len(), 1);
+    hourly.at(11 * HOUR + 10 * SECOND);
+    hourly.order(eth, OrderSide::Sell, "0.010");
+    hourly.at(11 * HOUR + 20 * SECOND);
+    hourly.order(eth, OrderSide::Buy, "0.010");
+    let reopened = serde_json::to_value(hourly.checkpoint()).unwrap();
+    assert_eq!(reopened["receipts"].as_array().unwrap().len(), 1);
+    assert_eq!(reopened["positions"].as_array().unwrap().len(), 1);
+    assert!(
+        reopened["positions"][0]["adjustments"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    hourly.client.stop().unwrap();
+
+    let restore = |checkpoint: serde_json::Value| {
+        let mut client = hourly_client(hourly.clock.clone(), hourly.cache.clone());
+        client.restore_account_quote_only().unwrap();
+        serde_json::from_value::<FundingCheckpoint>(checkpoint)
+            .map_err(anyhow::Error::from)
+            .and_then(|checkpoint| client.restore_funding(checkpoint))
+    };
+    restore(reopened).unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn hourly_funding_keeps_an_unchanged_rate_current_only_while_the_context_stream_is_live() {
     let mut hourly = Hourly::new(10 * HOUR + SECOND).await;
     let (eth, btc) = (hourly.eth.id(), hourly.btc.id());
