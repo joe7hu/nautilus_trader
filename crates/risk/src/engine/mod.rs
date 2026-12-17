@@ -62,6 +62,9 @@ use nautilus_portfolio::{Portfolio, manager::current_mark_margin};
 use rust_decimal::Decimal;
 use ustr::Ustr;
 
+const UNQUALIFIED_CURRENT_MARK_OPENING: &str =
+    "Additional current-mark cross-margin openings are unqualified";
+
 // Returns cash and wallet accounts for sell-balance checks; margin and betting accounts
 // follow their own sell paths.
 fn cash_or_wallet_account(account: &AccountAny) -> Option<&dyn Account> {
@@ -1151,7 +1154,8 @@ impl RiskEngine {
     /// The candidate's own ID is excluded from pending openings. Existing positions,
     /// other pending openings and their fee reserves remain included. This method does
     /// not mutate the account, reserve funds, emit events or approve the order.
-    /// Returns `None` when the native model, collateral or market inputs are unavailable.
+    /// Returns `None` when the native model, collateral or market inputs are unavailable,
+    /// or when an existing position makes the opening unqualified.
     #[must_use]
     pub fn current_mark_order_budget(
         &self,
@@ -1208,6 +1212,12 @@ impl RiskEngine {
         {
             return None;
         }
+
+        if Self::current_mark_increase_refusal(&cache, account, instrument, &[order], mark.value)
+            .is_some()
+        {
+            return None;
+        }
         let limit_price = order.price()?;
         let available = self.current_mark_available_collateral(account, instrument, &[order])?;
         let initial_margin = account
@@ -1251,6 +1261,53 @@ impl RiskEngine {
             required,
             ts_init,
         })
+    }
+
+    fn current_mark_increase_refusal(
+        cache: &Cache,
+        account: &MarginAccount,
+        instrument: &InstrumentAny,
+        orders: &[&OrderAny],
+        mark: Price,
+    ) -> Option<&'static str> {
+        let calculated = account.base.calculate_account_state;
+        let instrument_id = instrument.id();
+        let positions = cache.positions_open(
+            None,
+            calculated.then_some(&instrument_id),
+            None,
+            Some(&account.id()),
+            None,
+        );
+
+        if positions.is_empty() {
+            return None;
+        }
+        let same_side = orders.iter().all(|order| {
+            positions.iter().all(|position| {
+                position.is_long() == order.is_buy() && position.is_short() == order.is_sell()
+            })
+        });
+
+        if !calculated || !same_side {
+            return Some(UNQUALIFIED_CURRENT_MARK_OPENING);
+        }
+        let fits_tier = orders
+            .iter()
+            .map(|order| order.quantity().as_decimal())
+            .chain(
+                positions
+                    .iter()
+                    .map(|position| position.quantity.as_decimal()),
+            )
+            .try_fold(Decimal::ZERO, Decimal::checked_add)
+            .and_then(|total| Quantity::from_decimal_dp(total, instrument.size_precision()).ok())
+            .is_some_and(|quantity| {
+                account
+                    .calculate_initial_margin(instrument, quantity, mark, None)
+                    .is_ok()
+            });
+        (!fits_tier).then_some("Increased position exceeds the current margin tier")
     }
 
     fn current_mark_commission_reserve(
@@ -1593,7 +1650,12 @@ impl RiskEngine {
                         None,
                     );
                     let net = positions.iter().try_fold(Decimal::ZERO, |net, position| {
-                        net.checked_add(position.signed_decimal_qty())
+                        let quantity = position.quantity.as_decimal();
+                        if position.is_short() {
+                            net.checked_sub(quantity)
+                        } else {
+                            net.checked_add(quantity)
+                        }
                     });
                     let reducing = net.is_some_and(|net| {
                         orders.iter().all(|order| {
@@ -1617,19 +1679,9 @@ impl RiskEngine {
 
                 if opening_orders > 0 {
                     let cache = self.cache.borrow();
-                    let instrument_id = instrument.id();
-                    let has_position = !cache
-                        .positions_open(
-                            None,
-                            margin
-                                .base
-                                .calculate_account_state
-                                .then_some(&instrument_id),
-                            None,
-                            Some(&account.id()),
-                            None,
-                        )
-                        .is_empty();
+                    let position_refusal = Self::current_mark_increase_refusal(
+                        &cache, margin, instrument, orders, mark.value,
+                    );
                     let has_other_opening =
                         cache
                             .orders(None, None, None, None, None)
@@ -1648,14 +1700,17 @@ impl RiskEngine {
                                     })
                             });
 
-                    if opening_orders > 1 || has_position || has_other_opening {
-                        drop(cache);
-                        deny_margin(
-                            "Additional current-mark cross-margin openings are unqualified",
-                        );
+                    drop(cache);
+
+                    if opening_orders > 1 || has_other_opening {
+                        deny_margin(UNQUALIFIED_CURRENT_MARK_OPENING);
                         return false;
                     }
-                    drop(cache);
+
+                    if let Some(refusal) = position_refusal {
+                        deny_margin(refusal);
+                        return false;
+                    }
                     current_mark_collateral = if margin.base.calculate_account_state {
                         self.current_mark_available_collateral(margin, instrument, orders)
                     } else {
@@ -2146,10 +2201,13 @@ impl RiskEngine {
                 // Determine if order is position-reducing
                 let is_reducing = order.is_reduce_only()
                     || full_position_exit
-                    || (order.is_sell()
-                        && (cum_sell_qty_raw + effective_quantity.raw()) <= available_long_qty_raw)
-                    || (order.is_buy()
-                        && (cum_buy_qty_raw + effective_quantity.raw()) <= available_short_qty_raw);
+                    || (current_mark.is_none()
+                        && ((order.is_sell()
+                            && (cum_sell_qty_raw + effective_quantity.raw())
+                                <= available_long_qty_raw)
+                            || (order.is_buy()
+                                && (cum_buy_qty_raw + effective_quantity.raw())
+                                    <= available_short_qty_raw)));
 
                 if order.is_sell() {
                     cum_sell_qty_raw += effective_quantity.raw();

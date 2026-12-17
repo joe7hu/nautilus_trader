@@ -32,17 +32,23 @@ reinstalled through native configuration. Native risk refuses a disarmed account
 accounts without a pin retain their existing model, serialization and reserve semantics.
 
 This is a bounded conservative reserve contract, not a qualified implementation of all venue
-cross-margin buying power. Native risk admits one base-quantity limit IOC opening order on a flat account with an opening limit no worse
-than the current mark, then only limit IOC reduce-only exits until all positions and opening
-orders clear. Resting opening orders are unqualified because native matching does not recheck
-venue equity and margin before subsequent matches.
-Additional ordinary openings and multi-opening batches are refused. A first opening also needs
-cash for initial margin plus the larger nonnegative maker/taker commission budget, calculated
-natively at the larger mark/order price. The instrument's simulation fees must be selected
-explicitly; this does not qualify arbitrary fee-model overrides. In particular, cash free
+cross-margin buying power. On a calculated account, native risk admits one base-quantity limit IOC
+opening order at a time in each market. The order can also increase an existing position on the same
+side, if the increased position fits the margin tier at the current mark. An opening against an
+existing position or beside a pending opening in the same market is refused. On a reported account,
+an opening is refused while the account has a position or a pending opening in any market. Limit IOC
+reduce-only exits are admitted up to the exact position quantity. Resting opening orders are
+unqualified because native matching does not recheck venue equity and margin before subsequent
+matches. Multi-opening batches are refused. An opening also needs collateral for initial margin, for
+the larger nonnegative maker/taker commission budget, calculated natively at the larger mark/order
+price, and for the loss between an adverse limit price and the mark. On a calculated account,
+collateral is the account balance plus unrealized PnL, less the initial margin of all open positions
+and pending openings and less the commission and adverse price loss reserved for pending openings.
+On a reported account, it is the reported free balance. The instrument's simulation fees must be
+selected explicitly; this does not qualify arbitrary fee-model overrides. In particular, cash free
 balance is not venue opening capacity: the venue includes unrealized PnL in cross equity.
-Opposite-side open-order offsets and broader equity-aware admission remain unqualified.
-Zero default adapter fees are not a qualified trading fee schedule.
+Opposite-side open-order offsets and broader equity-aware admission remain unqualified. Zero default
+adapter fees are not a qualified trading fee schedule.
 
 Hyperliquid funding selects the full-precision positive oracle, with no mark or
 BBO fallback. Receipt-timed context predictions cannot become final hourly rates.

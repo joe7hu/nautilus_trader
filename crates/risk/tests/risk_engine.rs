@@ -10598,6 +10598,10 @@ impl MarginModel for CurrentMarkMarginModel {
         inverse: Option<bool>,
     ) -> anyhow::Result<Money> {
         let notional = instrument.try_calculate_notional_value(quantity, price, inverse)?;
+        anyhow::ensure!(
+            notional.as_decimal() <= dec!(32000),
+            "Leverage exceeds the current notional tier"
+        );
         let mut currency = notional.currency;
         if self.wrong_precision {
             currency.precision += 1;
@@ -10622,6 +10626,15 @@ impl MarginModel for CurrentMarkMarginModel {
 enum ExistingExposure {
     None,
     Position,
+    ShortPosition,
+    SameSidePositions,
+    PositionGain,
+    PositionLoss,
+    BothSides,
+    OtherAccountShort,
+    OppositePosition,
+    ReportedPosition,
+    TierPosition,
     OtherPosition,
     OtherPositionGain,
     OtherPositionLoss,
@@ -10650,11 +10663,103 @@ enum ExistingExposure {
     ExistingExposure::None,
     false
 )]
-#[case::additional_cross_opening_refused(
+#[case::same_side_increase(true, Some(0), "1000 USDT", ExistingExposure::Position, true)]
+#[case::same_side_increase_exact_budget(
+    true,
+    Some(0),
+    "601.2 USDT",
+    ExistingExposure::Position,
+    true
+)]
+#[case::same_side_increase_exceeds_collateral(
+    true,
+    Some(0),
+    "601.19 USDT",
+    ExistingExposure::Position,
+    false
+)]
+#[case::short_increase_exact_budget(
+    true,
+    Some(0),
+    "601.2 USDT",
+    ExistingExposure::ShortPosition,
+    true
+)]
+#[case::short_increase_exceeds_collateral(
+    true,
+    Some(0),
+    "601.19 USDT",
+    ExistingExposure::ShortPosition,
+    false
+)]
+#[case::increase_counts_every_same_side_position(
+    true,
+    Some(0),
+    "601.2 USDT",
+    ExistingExposure::SameSidePositions,
+    true
+)]
+#[case::increase_exceeds_collateral_beside_two_positions(
+    true,
+    Some(0),
+    "601.19 USDT",
+    ExistingExposure::SameSidePositions,
+    false
+)]
+#[case::increase_uses_gain_on_its_own_position(
+    true,
+    Some(0),
+    "501.2 USDT",
+    ExistingExposure::PositionGain,
+    true
+)]
+#[case::increase_counts_loss_on_its_own_position(
+    true,
+    Some(0),
+    "701.19 USDT",
+    ExistingExposure::PositionLoss,
+    false
+)]
+#[case::increase_with_a_loss_exact_budget(
+    true,
+    Some(0),
+    "701.2 USDT",
+    ExistingExposure::PositionLoss,
+    true
+)]
+#[case::positions_on_both_sides_refused(
+    true,
+    Some(0),
+    "5000 USDT",
+    ExistingExposure::BothSides,
+    false
+)]
+#[case::short_of_another_account_is_not_collateral(
+    true,
+    Some(0),
+    "601.19 USDT",
+    ExistingExposure::OtherAccountShort,
+    false
+)]
+#[case::opposite_side_opening_refused(
     true,
     Some(0),
     "1000 USDT",
-    ExistingExposure::Position,
+    ExistingExposure::OppositePosition,
+    false
+)]
+#[case::reported_same_side_increase_stays_unqualified(
+    true,
+    Some(0),
+    "1000 USDT",
+    ExistingExposure::ReportedPosition,
+    false
+)]
+#[case::increase_beyond_the_margin_tier_refused(
+    true,
+    Some(0),
+    "100000 USDT",
+    ExistingExposure::TierPosition,
     false
 )]
 #[case::submitted_opening_refused(
@@ -10825,7 +10930,10 @@ fn test_current_mark_risk_requires_pinned_model_known_mark_and_bounded_opening(
             .unwrap();
     }
 
-    if matches!(existing_exposure, ExistingExposure::ReportedOtherPosition) {
+    if matches!(
+        existing_exposure,
+        ExistingExposure::ReportedOtherPosition | ExistingExposure::ReportedPosition
+    ) {
         restored.base.calculate_account_state = false;
     }
     let account_id = restored.base.id;
@@ -10909,19 +11017,55 @@ fn test_current_mark_risk_requires_pinned_model_known_mark_and_bounded_opening(
         }
     }
 
-    if matches!(existing_exposure, ExistingExposure::Position) {
+    let other_account_id = AccountId::from("OTHER-001");
+    let existing_positions = match existing_exposure {
+        ExistingExposure::Position | ExistingExposure::ReportedPosition => {
+            vec![(account_id, OrderSide::Buy, "1.000", "3000.00")]
+        }
+        ExistingExposure::ShortPosition | ExistingExposure::OppositePosition => {
+            vec![(account_id, OrderSide::Sell, "1.000", "3000.00")]
+        }
+        ExistingExposure::SameSidePositions => vec![
+            (account_id, OrderSide::Buy, "0.400", "3000.00"),
+            (account_id, OrderSide::Buy, "0.600", "3000.00"),
+        ],
+        ExistingExposure::PositionGain => {
+            vec![(account_id, OrderSide::Buy, "1.000", "2900.00")]
+        }
+        ExistingExposure::PositionLoss => {
+            vec![(account_id, OrderSide::Buy, "1.000", "3100.00")]
+        }
+        ExistingExposure::BothSides => vec![
+            (account_id, OrderSide::Buy, "2.000", "3000.00"),
+            (account_id, OrderSide::Sell, "1.000", "3000.00"),
+        ],
+        ExistingExposure::OtherAccountShort => vec![
+            (account_id, OrderSide::Buy, "1.000", "3000.00"),
+            (other_account_id, OrderSide::Sell, "5.000", "3000.00"),
+        ],
+        ExistingExposure::TierPosition => {
+            vec![(account_id, OrderSide::Buy, "10.000", "3000.00")]
+        }
+        _ => Vec::new(),
+    };
+
+    for (index, (holder, side, quantity, price)) in existing_positions.into_iter().enumerate() {
         let fill = OrderFilledSpec::builder()
             .instrument_id(instrument_eth_usdt.id())
-            .account_id(account_id)
-            .position_id(PositionId::new("POSITION"))
-            .order_side(OrderSide::Buy)
-            .last_qty(Quantity::from("1.000"))
-            .last_px(Price::from("3000.00"))
+            .account_id(holder)
+            .client_order_id(ClientOrderId::new(format!("POSITION-FILL-{index}")))
+            .trade_id(TradeId::new(format!("POSITION-TRADE-{index}")))
+            .position_id(PositionId::new(format!("POSITION-{index}")))
+            .order_side(side)
+            .last_qty(Quantity::from(quantity))
+            .last_px(Price::from(price))
             .currency(Currency::USDT())
             .build();
-        let position = Position::new(&instrument_eth_usdt, fill);
         simple_cache
-            .add_position_without_order(&position, OmsType::Netting)
+            .add_position_without_order(
+                &Position::new(&instrument_eth_usdt, fill),
+                OmsType::Hedging,
+            )
             .unwrap();
     }
 
@@ -10955,7 +11099,10 @@ fn test_current_mark_risk_requires_pinned_model_known_mark_and_bounded_opening(
     let order = OrderTestBuilder::new(OrderType::Limit)
         .instrument_id(instrument_eth_usdt.id())
         .side(
-            if matches!(existing_exposure, ExistingExposure::AdverseSellOpening) {
+            if matches!(
+                existing_exposure,
+                ExistingExposure::AdverseSellOpening | ExistingExposure::ShortPosition
+            ) {
                 OrderSide::Sell
             } else {
                 OrderSide::Buy
@@ -10976,6 +11123,7 @@ fn test_current_mark_risk_requires_pinned_model_known_mark_and_bounded_opening(
             ExistingExposure::AdverseFractionalOpening => "3000.01",
             ExistingExposure::AdverseOpening => "3300.00",
             ExistingExposure::AdverseSellOpening => "2700.00",
+            ExistingExposure::ShortPosition => "3000.00",
             _ => "2500.00",
         }))
         .time_in_force(
@@ -11045,7 +11193,12 @@ fn test_current_mark_risk_requires_pinned_model_known_mark_and_bounded_opening(
         || mark_init != Some(0)
         || matches!(
             existing_exposure,
-            ExistingExposure::ReportedOtherPosition | ExistingExposure::WrongMarginPrecision
+            ExistingExposure::ReportedOtherPosition
+                | ExistingExposure::ReportedPosition
+                | ExistingExposure::OppositePosition
+                | ExistingExposure::BothSides
+                | ExistingExposure::TierPosition
+                | ExistingExposure::WrongMarginPrecision
         )
     {
         assert!(budget.is_none());
@@ -11054,6 +11207,12 @@ fn test_current_mark_risk_requires_pinned_model_known_mark_and_bounded_opening(
     if reinstall && mark_init == Some(0) {
         let deduction = match existing_exposure {
             ExistingExposure::None => Some(dec!(0)),
+            ExistingExposure::Position
+            | ExistingExposure::ShortPosition
+            | ExistingExposure::SameSidePositions
+            | ExistingExposure::OtherAccountShort => Some(dec!(300)),
+            ExistingExposure::PositionGain => Some(dec!(200)),
+            ExistingExposure::PositionLoss => Some(dec!(400)),
             ExistingExposure::OtherPosition => Some(dec!(60)),
             ExistingExposure::OtherPositionGain => Some(dec!(-210)),
             ExistingExposure::OtherPositionLoss => Some(dec!(330)),
@@ -11141,8 +11300,150 @@ fn test_current_mark_risk_requires_pinned_model_known_mark_and_bounded_opening(
         get_execute_order_event_handler_messages(&execute_order_event_handler).len(),
         usize::from(admitted)
     );
-    assert_eq!(
-        get_process_order_event_handler_messages(&process_order_event_handler).len(),
-        usize::from(!admitted)
+    let denied = get_process_order_event_handler_messages(&process_order_event_handler);
+    assert_eq!(denied.len(), usize::from(!admitted));
+    let expected_refusal = match existing_exposure {
+        ExistingExposure::OppositePosition
+        | ExistingExposure::BothSides
+        | ExistingExposure::ReportedPosition => {
+            Some("Additional current-mark cross-margin openings are unqualified")
+        }
+        ExistingExposure::TierPosition => {
+            Some("Increased position exceeds the current margin tier")
+        }
+        ExistingExposure::OtherAccountShort => Some("exceeds free collateral"),
+        _ => None,
+    };
+
+    if let Some(expected) = expected_refusal {
+        let OrderEventAny::Denied(denied) = &denied[0] else {
+            panic!("expected a denial, was {:?}", denied[0]);
+        };
+        assert!(
+            denied.reason.as_str().contains(expected),
+            "{}",
+            denied.reason
+        );
+    }
+}
+
+#[rstest]
+#[case::long_exact_close(OrderSide::Buy, "0.300", true)]
+#[case::long_close_beyond_position_refused(OrderSide::Buy, "0.301", false)]
+#[case::short_exact_close(OrderSide::Sell, "0.300", true)]
+#[case::short_close_beyond_position_refused(OrderSide::Sell, "0.301", false)]
+fn test_current_mark_exit_uses_exact_position_quantity_after_resizes(
+    #[case] entry: OrderSide,
+    #[case] close_quantity: &str,
+    #[case] admitted: bool,
+    strategy_id_ema_cross: StrategyId,
+    client_id_binance: ClientId,
+    trader_id: TraderId,
+    instrument_eth_usdt: InstrumentAny,
+    process_order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
+    execute_order_event_handler: TypedIntoMessageSavingHandler<TradingCommand>,
+    mut simple_cache: Cache,
+) {
+    use nautilus_model::{accounts::margin_model::MarginModelHandle, data::MarkPriceUpdate};
+
+    let exit = if entry == OrderSide::Buy {
+        OrderSide::Sell
+    } else {
+        OrderSide::Buy
+    };
+    let instrument_id = instrument_eth_usdt.id();
+    simple_cache
+        .add_instrument(instrument_eth_usdt.clone())
+        .unwrap();
+    let mut account = margin_account_with_usdt_balance("1000 USDT", "0 USDT", "1000 USDT");
+    account.set_default_leverage(dec!(10));
+    account
+        .set_margin_model(MarginModelHandle::new(CurrentMarkMarginModel {
+            wrong_precision: false,
+        }))
+        .unwrap();
+    let account_id = account.base.id;
+    simple_cache
+        .add_account(AccountAny::Margin(account))
+        .unwrap();
+    simple_cache
+        .add_mark_price(MarkPriceUpdate::new(
+            instrument_id,
+            Price::from("3000.00"),
+            0.into(),
+            0.into(),
+        ))
+        .unwrap();
+
+    let position_id = PositionId::new("POSITION");
+    let fill = |side, quantity: &str, number: u64| {
+        OrderFilledSpec::builder()
+            .instrument_id(instrument_id)
+            .account_id(account_id)
+            .position_id(position_id)
+            .client_order_id(ClientOrderId::new(format!("FILL-{number}")))
+            .trade_id(TradeId::new(format!("TRADE-{number}")))
+            .order_side(side)
+            .last_qty(Quantity::from(quantity))
+            .last_px(Price::from("3000.00"))
+            .currency(Currency::USDT())
+            .build()
+    };
+    let mut position = Position::new(&instrument_eth_usdt, fill(entry, "1000.300", 1));
+    position.apply(&fill(exit, "1000.000", 2));
+    assert_eq!(position.quantity, Quantity::from("0.300"));
+    assert_ne!(position.signed_decimal_qty().abs(), dec!(0.3));
+    simple_cache
+        .add_position(&position, OmsType::Netting)
+        .unwrap();
+
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument_id)
+        .client_order_id(ClientOrderId::new("CLOSE"))
+        .side(exit)
+        .quantity(Quantity::from(close_quantity))
+        .price(Price::from("3000.00"))
+        .time_in_force(TimeInForce::Ioc)
+        .reduce_only(true)
+        .build();
+    simple_cache
+        .add_order(
+            order.clone(),
+            Some(position_id),
+            Some(client_id_binance),
+            false,
+        )
+        .unwrap();
+    let mut risk_engine =
+        get_risk_engine(Some(Rc::new(RefCell::new(simple_cache))), None, None, false);
+    let command = reducing_command(
+        trader_id,
+        client_id_binance,
+        strategy_id_ema_cross,
+        &order,
+        None,
+        risk_engine.clock().borrow().timestamp_ns(),
     );
+
+    risk_engine.execute(TradingCommand::SubmitOrder(command));
+
+    let denied = get_process_order_event_handler_messages(&process_order_event_handler);
+    let sent = get_execute_order_event_handler_messages(&execute_order_event_handler);
+    assert_eq!(
+        (denied.len(), sent.len()),
+        (usize::from(!admitted), usize::from(admitted))
+    );
+    if !admitted {
+        let OrderEventAny::Denied(denied) = &denied[0] else {
+            panic!("expected a denial, was {:?}", denied[0]);
+        };
+        assert!(
+            denied
+                .reason
+                .as_str()
+                .contains("Current-mark exit does not reduce the existing position"),
+            "{}",
+            denied.reason
+        );
+    }
 }
